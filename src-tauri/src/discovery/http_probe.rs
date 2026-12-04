@@ -139,23 +139,21 @@ pub async fn probe(
         };
     }
 
-    let prefer_https = matches!(port, 443 | 8443 | 9443);
-    let protocols: Vec<HttpProtocol> = if prefer_https {
-        let mut v = vec![HttpProtocol::Https];
-        if settings.probe_http {
-            v.push(HttpProtocol::Http);
-        }
-        v
+    // Well-known TLS ports are probed with HTTPS first, but a disabled probing
+    // mode is a hard limit: it is never used even as a fallback.
+    let https_first = matches!(port, 443 | 8443 | 9443);
+    let ordered: [HttpProtocol; 2] = if https_first {
+        [HttpProtocol::Https, HttpProtocol::Http]
     } else {
-        let mut v = Vec::new();
-        if settings.probe_http {
-            v.push(HttpProtocol::Http);
-        }
-        if settings.probe_https {
-            v.push(HttpProtocol::Https);
-        }
-        v
+        [HttpProtocol::Http, HttpProtocol::Https]
     };
+    let protocols: Vec<HttpProtocol> = ordered
+        .into_iter()
+        .filter(|protocol| match protocol {
+            HttpProtocol::Http => settings.probe_http,
+            HttpProtocol::Https => settings.probe_https,
+        })
+        .collect();
 
     let mut last_error: Option<String> = None;
     let mut tls_error = false;

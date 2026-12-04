@@ -143,6 +143,27 @@ pub struct Evidence {
     pub weight: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+
+impl Transport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+
+    /// Only stream transports can carry an HTTP request.
+    pub fn is_http_capable(self) -> bool {
+        matches!(self, Self::Tcp)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListenerEndpoint {
@@ -186,6 +207,17 @@ impl Default for HealthInfo {
     }
 }
 
+/// One point of in-memory health history used for sparklines in the UI. It is
+/// never persisted; the ring buffer is rebuilt from live scans.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthSample {
+    pub at: i64,
+    pub status: HealthStatus,
+    pub latency_ms: Option<u64>,
+    pub cpu_percent: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceUsage {
@@ -226,6 +258,8 @@ pub struct DiscoveredService {
     pub title: Option<String>,
     pub http_status: Option<u16>,
     pub health: HealthInfo,
+    #[serde(default)]
+    pub history: Vec<HealthSample>,
     pub resources: Option<ResourceUsage>,
     pub start_time: Option<i64>,
     pub access: AccessLevel,
@@ -390,6 +424,24 @@ impl ShutdownStrategy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartPolicy {
+    /// A crashed service stays failed until the user acts (default).
+    Never,
+    /// Restart after an unexpected non-zero exit, with exponential backoff.
+    OnFailure,
+}
+
+impl RestartPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::OnFailure => "on-failure",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvVarInfo {
@@ -416,6 +468,13 @@ pub struct ManagedServiceDefinition {
     pub startup_timeout_secs: u64,
     pub shutdown_strategy: ShutdownStrategy,
     pub auto_start: bool,
+    /// Optional project/group label used to start and stop related services together.
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default = "default_restart_policy")]
+    pub restart_policy: RestartPolicy,
+    #[serde(default = "default_max_restart_attempts")]
+    pub max_restart_attempts: u32,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -442,6 +501,9 @@ pub struct ManagedRuntime {
     pub last_error: Option<String>,
     pub health: HealthInfo,
     pub uptime_seconds: Option<u64>,
+    /// Consecutive automatic restarts since the service last ran healthily.
+    #[serde(default)]
+    pub restart_attempts: u32,
 }
 
 impl Default for ManagedRuntime {
@@ -455,6 +517,7 @@ impl Default for ManagedRuntime {
             last_error: None,
             health: HealthInfo::default(),
             uptime_seconds: None,
+            restart_attempts: 0,
         }
     }
 }
@@ -501,6 +564,20 @@ pub struct ManagedServiceInput {
     pub shutdown_strategy: ShutdownStrategy,
     #[serde(default)]
     pub auto_start: bool,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default = "default_restart_policy")]
+    pub restart_policy: RestartPolicy,
+    #[serde(default = "default_max_restart_attempts")]
+    pub max_restart_attempts: u32,
+}
+
+fn default_restart_policy() -> RestartPolicy {
+    RestartPolicy::Never
+}
+
+fn default_max_restart_attempts() -> u32 {
+    3
 }
 
 fn default_startup_timeout() -> u64 {
@@ -754,6 +831,40 @@ pub enum DiscoveryEventReason {
 pub struct DiscoveryEvent {
     pub reason: DiscoveryEventReason,
     pub snapshot: DiscoverySnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    pub created: Vec<String>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+impl ImportReport {
+    pub fn new() -> Self {
+        Self {
+            created: Vec::new(),
+            skipped: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+}
+
+impl Default for ImportReport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Export envelope for managed service definitions. Secret values are never
+/// included: only the key name and a has-value marker survive a round trip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedServiceBundle {
+    pub version: u32,
+    pub exported_at: String,
+    pub services: Vec<ManagedServiceDefinition>,
 }
 
 pub const EVENT_DISCOVERY_UPDATED: &str = "discovery://updated";

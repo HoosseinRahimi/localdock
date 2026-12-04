@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Clock,
+  Download,
   FileText,
   FolderGit2,
   MoreHorizontal,
@@ -15,6 +16,7 @@ import {
   ShieldCheck,
   Square,
   Trash2,
+  Upload,
   Zap,
 } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
@@ -34,6 +36,8 @@ import { useManagedServices } from "@/hooks/use-data";
 import { api, errorMessage } from "@/lib/ipc";
 import { queryKeys } from "@/lib/query-client";
 import {
+  copiesText,
+  readClipboardText,
   formatRelativeTime,
   formatUptime,
   healthMeta,
@@ -68,6 +72,7 @@ export function ManagedPage() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [editing, setEditing] = useState<ManagedService | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
+  const [groupPending, setGroupPending] = useState<string | null>(null);
   const [forceCandidate, setForceCandidate] = useState<ManagedService | null>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<ManagedService | null>(null);
 
@@ -84,6 +89,21 @@ export function ManagedPage() {
 
   const running = sorted.filter((entry) => entry.runtime.state === "running");
   const failed = sorted.filter((entry) => entry.runtime.state === "failed");
+
+  const grouped = useMemo(() => {
+    const map = new Map<string, ManagedService[]>();
+    for (const service of sorted) {
+      const key = service.definition.group ?? "";
+      const list = map.get(key);
+      if (list) list.push(service);
+      else map.set(key, [service]);
+    }
+    return Array.from(map.entries()).sort(([a], [b]) => {
+      if (!a) return 1;
+      if (!b) return -1;
+      return a.localeCompare(b);
+    });
+  }, [sorted]);
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.managed });
@@ -182,6 +202,56 @@ export function ManagedPage() {
     setPage("logs");
   };
 
+  const groupAction = useMutation({
+    mutationFn: ({ group, kind }: { group: string; kind: "start" | "stop" }) =>
+      kind === "start" ? api.startManagedGroup(group) : api.stopManagedGroup(group),
+    onMutate: ({ group }) => setGroupPending(group),
+    onSuccess: (results, { group, kind }) => {
+      const failures = results.filter((result) => !result.ok).length;
+      toast({
+        title: `${kind === "start" ? "Started" : "Stopped"} ${
+          results.length - failures
+        } of ${results.length}`,
+        description: `${group}${failures ? ` · ${failures} reported errors` : ""}`,
+        tone: failures ? "warning" : "success",
+      });
+      refresh();
+    },
+    onError: (error) =>
+      toast({ title: "Group action failed", description: errorMessage(error), tone: "error" }),
+    onSettled: () => setGroupPending(null),
+  });
+
+  const transfer = useMutation({
+    mutationFn: async (kind: "export" | "import") => {
+      if (kind === "export") {
+        const json = await api.exportManaged();
+        await copiesText(json);
+        return {
+          kind,
+          message: "The export JSON is on your clipboard. It contains no secret values.",
+          tone: "success" as const,
+        };
+      }
+      const text = await readClipboardText();
+      const report = await api.importManaged(text);
+      const summary = `${report.created.length} imported · ${report.skipped.length} skipped`;
+      return {
+        kind,
+        message: report.errors.length
+          ? `${summary} · ${report.errors.length} failed: ${report.errors[0]}`
+          : summary,
+        tone: (report.errors.length ? "warning" : "success") as "warning" | "success",
+      };
+    },
+    onSuccess: ({ kind, message, tone }) => {
+      toast({ title: kind === "export" ? "Export copied" : "Import finished", description: message, tone });
+      refresh();
+    },
+    onError: (error) =>
+      toast({ title: "Transfer failed", description: errorMessage(error), tone: "error" }),
+  });
+
   return (
     <div className="flex h-full flex-col overflow-hidden">
       <PageHeader
@@ -205,6 +275,25 @@ export function ManagedPage() {
             >
               <Zap className="h-3.5 w-3.5" /> Start all
             </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="secondary" size="sm" disabled={transfer.isPending}>
+                  <Download className="h-3.5 w-3.5" /> Transfer
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem
+                  onSelect={() => {
+                    if (sorted.length > 0) transfer.mutate("export");
+                  }}
+                >
+                  <Download /> Export to clipboard
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => transfer.mutate("import")}>
+                  <Upload /> Import from clipboard
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
             <Button
               size="sm"
               onClick={() => {
@@ -251,31 +340,64 @@ export function ManagedPage() {
               }
             />
           ) : (
-            <div className="grid gap-2.5 lg:grid-cols-2">
-              {sorted.map((service) => (
-                <ManagedCard
-                  key={service.definition.id}
-                  service={service}
-                  allServices={sorted}
-                  pending={pendingId === service.definition.id || bulk.isPending}
-                  onStart={() => action.mutate({ service, kind: "start" })}
-                  onStop={() => action.mutate({ service, kind: "stop" })}
-                  onRestart={() => action.mutate({ service, kind: "restart" })}
-                  onEdit={() => {
-                    setEditing(service);
-                    setEditorOpen(true);
-                  }}
-                  onLogs={() => openLogs(service)}
-                  onDelete={() => setDeleteCandidate(service)}
-                />
+            <div className="space-y-5">
+              {grouped.map(([group, services]) => (
+                <section key={group || "__ungrouped"}>
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <h3 className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                      {group || "Ungrouped"}
+                      <span className="font-mono text-[9px] opacity-60">{services.length}</span>
+                    </h3>
+                    {group ? (
+                      <div className="flex items-center gap-1">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={groupPending === group}
+                          onClick={() => groupAction.mutate({ group, kind: "start" })}
+                        >
+                          <Zap className="h-3 w-3" /> Start group
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={groupPending === group}
+                          onClick={() => groupAction.mutate({ group, kind: "stop" })}
+                        >
+                          <Pause className="h-3 w-3" /> Stop group
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="grid gap-2.5 lg:grid-cols-2">
+                    {services.map((service) => (
+                      <ManagedCard
+                        key={service.definition.id}
+                        service={service}
+                        allServices={sorted}
+                        pending={pendingId === service.definition.id || bulk.isPending}
+                        onStart={() => action.mutate({ service, kind: "start" })}
+                        onStop={() => action.mutate({ service, kind: "stop" })}
+                        onRestart={() => action.mutate({ service, kind: "restart" })}
+                        onEdit={() => {
+                          setEditing(service);
+                          setEditorOpen(true);
+                        }}
+                        onLogs={() => openLogs(service)}
+                        onDelete={() => setDeleteCandidate(service)}
+                      />
+                    ))}
+                  </div>
+                </section>
               ))}
             </div>
           )}
 
           <p className="text-[9.5px] leading-relaxed text-muted-foreground">
             Readiness checks use the expected port and health URL. Startup dependencies are
-            resolved with cycle detection. Limit: 64 environment variables and 600 second startup
-            timeout per service.
+            resolved with cycle detection. Services in one group start and stop together, and an
+            unexpected exit restarts with 1s→30s backoff up to the configured budget. Limit: 64
+            environment variables and 600 second startup timeout per service.
           </p>
         </div>
       </div>
@@ -378,6 +500,11 @@ function ManagedCard({
               {definition.autoStart ? (
                 <Badge variant="outline" className="px-1.5 py-0 text-[8.5px]">
                   auto
+                </Badge>
+              ) : null}
+              {definition.restartPolicy === "on-failure" ? (
+                <Badge variant="outline" className="px-1.5 py-0 text-[8.5px]">
+                  restart ×{definition.maxRestartAttempts}
                 </Badge>
               ) : null}
             </div>

@@ -72,7 +72,7 @@ impl WslProvider {
             self.detail = Some("wsl.exe was not found.".into());
             return false;
         };
-        let output = run_command(&path, &["-l".into(), "-v".into()], Duration::from_secs(5));
+        let output = run_command(&path, &["-l".into(), "-v".into()], Duration::from_secs(5)).await;
         match output {
             Ok(output) => {
                 let text = decode_wsl_output(&output.stdout);
@@ -80,6 +80,7 @@ impl WslProvider {
                 if distributions.is_empty() {
                     let quiet =
                         run_command(&path, &["-l".into(), "-q".into()], Duration::from_secs(5))
+                            .await
                             .ok();
                     if let Some(quiet) = quiet {
                         distributions = parse_distribution_names(&decode_wsl_output(&quiet.stdout));
@@ -175,6 +176,7 @@ async fn scan_distribution(
         ],
         WSL_TIMEOUT,
     )
+    .await
     .map_err(|error| format!("{name}: {error}"))?;
     if !output.status.success() {
         let stderr = decode_wsl_output(&output.stderr);
@@ -187,30 +189,27 @@ async fn scan_distribution(
     Ok(parse_listener_output(&text, distribution))
 }
 
-fn run_command(
+async fn run_command(
     path: &PathBuf,
     args: &[String],
     timeout: Duration,
 ) -> Result<std::process::Output, String> {
-    let path = path.clone();
-    let args = args.to_vec();
-    let mut command = std::process::Command::new(path);
+    let mut command = tokio::process::Command::new(path);
     command.args(args);
     command.stdin(std::process::Stdio::null());
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    // A distribution that ignores the timeout must not leave a wsl.exe behind.
+    command.kill_on_drop(true);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    // WSL commands occasionally block on distro startup; run them on a blocking
-    // thread so the async discovery scan remains responsive.
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = command.output().map_err(|error| error.to_string());
-        let _ = tx.send(result);
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(result) => result,
+    // WSL commands occasionally block on distro startup. Awaiting through tokio
+    // keeps the call off the async worker threads, so a slow distribution cannot
+    // stall the rest of the discovery scan.
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
         Err(_) => Err("WSL command timed out".into()),
     }
 }

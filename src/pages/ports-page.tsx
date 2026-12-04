@@ -5,15 +5,22 @@ import {
   CheckCircle2,
   Globe2,
   Lock,
+  Power,
   Search,
   ShieldAlert,
   X,
 } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Input, Select } from "@/components/ui/input";
 import { EmptyState, Skeleton } from "@/components/ui/misc";
 import { ServiceKindIcon } from "@/components/services/service-visuals";
+import {
+  StopProcessDialog,
+  processTargetFromService,
+  type StopTarget,
+} from "@/components/processes/stop-process-dialog";
 import {
   buildAddress,
   frameworkLabel,
@@ -23,8 +30,9 @@ import {
 } from "@/lib/format";
 import { useDiscovery } from "@/hooks/use-data";
 import { useUiStore } from "@/stores/ui-store";
+import { toast } from "@/stores/toast-store";
 import { cn } from "@/lib/utils";
-import type { BindScope } from "@/lib/types";
+import type { BindScope, DiscoveredService } from "@/lib/types";
 
 type ScopeFilter = "all" | "loopback" | "exposed";
 
@@ -33,6 +41,22 @@ export function PortsPage() {
   const setServiceDetail = useUiStore((state) => state.setServiceDetail);
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<ScopeFilter>("all");
+  const [stopTarget, setStopTarget] = useState<StopTarget | null>(null);
+  const [stopOpen, setStopOpen] = useState(false);
+
+  const requestKill = (service: DiscoveredService) => {
+    const target = processTargetFromService(service);
+    if (!target) {
+      toast({
+        title: "Owning process not available",
+        description: "LocalDock cannot attribute this endpoint to a process it may stop.",
+        tone: "warning",
+      });
+      return;
+    }
+    setStopTarget(target);
+    setStopOpen(true);
+  };
 
   const services = discovery?.services ?? [];
   const conflicts = discovery?.conflicts ?? [];
@@ -40,7 +64,7 @@ export function PortsPage() {
   const listeners = useMemo(() => {
     return services.flatMap((service) =>
       service.listeners.map((listener) => ({
-        key: `${service.id}:${listener.address}:${listener.port}:${listener.family}`,
+        key: `${service.id}:${listener.address}:${listener.port}:${listener.family}:${listener.protocol}`,
         service,
         listener,
       })),
@@ -57,6 +81,7 @@ export function PortsPage() {
         return [
           String(listener.port),
           listener.address,
+          listener.protocol,
           serviceTitle(service),
           service.processName ?? "",
           service.framework ? frameworkLabel(service.framework) ?? "" : "",
@@ -65,7 +90,7 @@ export function PortsPage() {
           .toLowerCase()
           .includes(needle);
       })
-      .sort((a, b) => a.listener.port - b.listener.port);
+      .sort((a, b) => a.listener.port - b.listener.port || a.listener.protocol.localeCompare(b.listener.protocol));
   }, [listeners, query, scope]);
 
   const exposedCount = listeners.filter((entry) => entry.listener.scope !== "loopback").length;
@@ -77,7 +102,7 @@ export function PortsPage() {
     <div className="flex h-full flex-col overflow-hidden">
       <PageHeader
         title="Ports"
-        description={`${listeners.length} TCP bindings · ${exposedCount} reachable off loopback`}
+        description={`${listeners.length} socket bindings · ${exposedCount} reachable off loopback`}
         actions={
           <>
             <Badge variant={conflicts.length ? "warning" : "success"} className="h-6 gap-1">
@@ -89,7 +114,7 @@ export function PortsPage() {
               {conflicts.length ? `${conflicts.length} conflicts` : "no conflicts"}
             </Badge>
             <Badge variant="outline" className="h-6 gap-1">
-              <Cable className="h-2.5 w-2.5" /> GetExtendedTcpTable
+              <Cable className="h-2.5 w-2.5" /> GetExtendedTcpTable + UdpTable
             </Badge>
           </>
         }
@@ -200,7 +225,7 @@ export function PortsPage() {
           ) : filtered.length === 0 ? (
             <EmptyState
               icon={<Cable />}
-              title="No matching TCP bindings"
+              title="No matching socket bindings"
               description="Change the filter or refresh discovery after starting a service."
             />
           ) : (
@@ -215,6 +240,7 @@ export function PortsPage() {
                     <th className="px-3 py-2 font-medium">Service</th>
                     <th className="px-3 py-2 font-medium">Process</th>
                     <th className="px-3 py-2 font-medium">Provider</th>
+                    <th className="w-10 px-3 py-2 font-medium" />
                   </tr>
                 </thead>
                 <tbody>
@@ -229,6 +255,9 @@ export function PortsPage() {
                         <td className="px-3 py-2">
                           <span className="mono text-[12px] font-medium text-foreground/90">
                             {listener.port}
+                          </span>
+                          <span className="ml-1 text-[8.5px] uppercase text-muted-foreground/70">
+                            {listener.protocol}
                           </span>
                         </td>
                         <td className="mono px-3 py-2 text-[10.5px] text-muted-foreground">
@@ -283,6 +312,21 @@ export function PortsPage() {
                         <td className="px-3 py-2 text-[10px] text-muted-foreground">
                           {providerLabel(service.provider)}
                         </td>
+                        <td className="px-3 py-2">
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`Stop the process listening on port ${listener.port}`}
+                            title="Free this port by stopping its owning process"
+                            disabled={!service.pid || service.isCritical}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              requestKill(service);
+                            }}
+                          >
+                            <Power className="h-3 w-3" />
+                          </Button>
+                        </td>
                       </tr>
                     );
                   })}
@@ -292,12 +336,19 @@ export function PortsPage() {
           )}
 
           <p className="text-[9.5px] leading-relaxed text-muted-foreground">
-            Listener data comes from the Windows IP Helper API and is refreshed every{" "}
+            Listener data comes from the Windows IP Helper API (TCP and UDP) and is refreshed every{" "}
             {discovery ? `${Math.round(discovery.scanDurationMs)}ms scan` : "few seconds"}. A
             listener that is not shown here cannot be reached by LocalDock.
           </p>
         </div>
       </div>
+
+      <StopProcessDialog
+        target={stopTarget}
+        mode="force"
+        open={stopOpen}
+        onOpenChange={setStopOpen}
+      />
     </div>
   );
 }

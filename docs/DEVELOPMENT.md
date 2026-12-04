@@ -84,6 +84,19 @@ Installer artifacts then appear under
 3. Update the TypeScript types and editor dialog.
 4. Ensure secrets are never echoed back through `EnvVarInfo`.
 
+Restart policy, group, and the clipboard transfer format follow this path: a new field is added to
+both `ManagedServiceInput` and `ManagedServiceDefinition` with a `#[serde(default)]`, so definitions
+written by an older build still load. Never put a secret value into the export bundle; `export()`
+emits the key and `has_value` only.
+
+## Automatic restarts
+
+`schedule_restart` in `services/mod.rs` only runs for `RestartPolicy::OnFailure`, only after an
+unexpected non-zero exit, and only while `runtime.restart_attempts` is below
+`max_restart_attempts` (capped at 10). The delay is 1, 2, 4, 8, 16, then 30 seconds. The budget is
+refilled after the service has stayed running for a minute. A manual start, a manual stop, or a
+restart clears the counter through the intentional-stop path.
+
 ## Testing philosophy
 
 - Rust unit tests cover parsing, classification, grouping, URL policy, redaction, process guards,

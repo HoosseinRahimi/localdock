@@ -12,6 +12,7 @@ import {
   type DiscoverySnapshot,
   type DockerContainer,
   type ForceStopRequest,
+  type ImportReport,
   type ManagedLogEvent,
   type ManagedLogs,
   type ManagedService,
@@ -107,6 +108,11 @@ export const api = {
   restartManaged: (id: string) => call<ManagedService>("restart_managed_service", { id }),
   startAllManaged: () => call<ActionResult[]>("start_all_managed_services"),
   stopAllManaged: () => call<ActionResult[]>("stop_all_managed_services"),
+  startManagedGroup: (group: string) =>
+    call<ActionResult[]>("start_managed_group", { group }),
+  stopManagedGroup: (group: string) => call<ActionResult[]>("stop_managed_group", { group }),
+  exportManaged: () => call<string>("export_managed_services"),
+  importManaged: (json: string) => call<ImportReport>("import_managed_services", { json }),
   managedLogs: (id: string, limit = 400) =>
     call<ManagedLogs>("get_managed_logs", { id, limit }),
   allManagedLogs: (limitPerService = 200) =>

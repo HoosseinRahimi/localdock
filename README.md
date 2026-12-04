@@ -9,8 +9,8 @@ cloud sync, no shell execution, no elevation requests.
 
 ## What it does
 
-- **Live listener discovery** using the Windows IP Helper API (`GetExtendedTcpTable`). No port
-  scanning, no 65,535-port sweeps.
+- **Live listener discovery** using the Windows IP Helper API (`GetExtendedTcpTable` and
+  `GetExtendedUdpTable`). No port scanning, no 65,535-port sweeps.
 - **Process attribution** from the same native snapshot: PID, executable path, command line, parent,
   working directory, CPU, memory, and uptime where Windows permits access.
 - **IPv4/IPv6 de-duplication** — `127.0.0.1:5173` and `[::1]:5173` owned by one process become one
@@ -23,13 +23,19 @@ cloud sync, no shell execution, no elevation requests.
 - **Safe process control** with explicit confirmation. Critical Windows processes are protected;
   force termination requires acknowledgement and the exact process name.
 - **Managed services** — register executables (with arguments, environment, working directory,
-  health URL, startup dependencies) and start/stop/restart them with captured logs.
+  health URL, startup dependencies, group, and restart policy) and start/stop/restart them with
+  captured logs. Unexpected exits restart with exponential backoff up to a per-service budget.
+- **Groups and transfer** — label registrations with a group to start/stop them together, and move
+  definitions between machines as JSON on the clipboard (secret values never leave the machine).
+- **Health history** — every service keeps a small in-memory ring buffer of probe latency and CPU,
+  drawn as a sparkline in the service card and detail dialog.
 - **Secrets in Windows Credential Manager** via `keyring`; values are never returned to the UI or
   logs, and log output is redacted.
 - **Optional providers** for Docker Desktop and WSL2. Both degrade gracefully and never block
-  native discovery.
+  native discovery. TCP and UDP bindings are enumerated; only TCP endpoints are probed over HTTP.
 - **Desktop integration**: tray icon, close-to-tray, native notifications, single-instance
   enforcement, window-state persistence.
+- **State-change notifications** when a service turns unhealthy or starts listening beyond loopback.
 - **Persistent local state** in SQLite, including settings, managed definitions, favorites, and
   custom labels.
 
@@ -81,6 +87,9 @@ pnpm build              # production frontend bundle
 pnpm tauri build        # MSI + NSIS installers
 ```
 
+The same checks run in CI on `windows-latest` for every push to `main` and every pull request
+(`.github/workflows/ci.yml`).
+
 For low-disk machines, direct Cargo output elsewhere:
 
 ```powershell
@@ -89,11 +98,11 @@ $env:CARGO_TARGET_DIR = 'D:\localdock-target'
 
 ## How discovery works
 
-1. `winapi::enumerate_listeners` reads the extended TCP table for listeners only.
+1. `winapi::enumerate_listeners` reads the extended TCP and UDP tables for bound endpoints only.
 2. The process sampler maps PIDs to process metadata once per scan.
-3. `discovery::group` collapses address families per `(pid, port)`, computes stable fingerprints,
-   and reports genuine port conflicts.
-4. `http_probe` performs a small bounded request with a per-scan concurrency limit.
+3. `discovery::group` collapses address families per `(pid, port, transport)`, computes stable
+   fingerprints, and reports genuine port conflicts.
+4. `http_probe` performs a small bounded request, over TCP only, with a per-scan concurrency limit.
 5. `classify` combines process, command-line, path, HTTP, and port evidence into a service kind,
    framework, and confidence score.
 6. The snapshot is cached, emitted to the UI, and persisted metadata (favorites/labels) is applied.
@@ -133,7 +142,8 @@ See [SECURITY.md](SECURITY.md) for the full threat model.
 - **Docker discovery requires the CLI and a running daemon.** Only published TCP ports are
   represented.
 - **HTTP classification is heuristic.** Confidence and evidence are shown so a wrong guess is
-  visible rather than hidden. Non-HTTP listeners are never presented as web dashboards.
+  visible rather than hidden. Non-HTTP listeners, including every UDP endpoint, are never
+  presented as web dashboards.
 - **Graceful shutdown does not always work.** Console applications launched without a window may
   need explicit Force Stop; LocalDock never escalates to force automatically.
 - **Embedded dashboards inherit WebView2 behavior.** Sites that refuse framing, require

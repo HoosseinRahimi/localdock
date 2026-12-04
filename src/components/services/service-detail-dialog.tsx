@@ -24,7 +24,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ServiceKindIcon, ConfidenceBar } from "@/components/services/service-visuals";
+import { ServiceKindIcon, ConfidenceBar, Sparkline } from "@/components/services/service-visuals";
 import {
   StopProcessDialog,
   processTargetFromService,
@@ -465,6 +465,14 @@ export function ServiceDetailDialog({
                     </div>
                   </div>
                 </div>
+                {service.history.length > 2 ? (
+                  <div className="mt-2 flex items-center justify-between border-t border-border/50 pt-2">
+                    <span className="text-[9px] text-muted-foreground">
+                      Recent {service.history.length} probes
+                    </span>
+                    <Sparkline history={service.history} className="w-28" />
+                  </div>
+                ) : null}
                 {service.health.detail ? (
                   <p className="mt-2 border-t border-border/50 pt-2 text-[9.5px] leading-relaxed text-muted-foreground">
                     {service.health.detail}

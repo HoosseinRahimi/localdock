@@ -214,6 +214,13 @@ export function copiesText(text: string): Promise<void> {
   return Promise.reject(new Error("Clipboard access is unavailable"));
 }
 
+export function readClipboardText(): Promise<string> {
+  if (navigator.clipboard?.readText) {
+    return navigator.clipboard.readText();
+  }
+  return Promise.reject(new Error("Clipboard read access is unavailable"));
+}
+
 export interface ServiceFilters {
   query: string;
   kind: "all" | ServiceKind;

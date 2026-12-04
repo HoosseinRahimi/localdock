@@ -48,6 +48,11 @@ export function makeService(
       detail: null,
       url: `http://127.0.0.1:${overrides.primaryPort}/`,
     },
+    history: [
+      { at: Math.floor(Date.now() / 1000) - 60, status: "unknown", latencyMs: null, cpuPercent: 0 },
+      { at: Math.floor(Date.now() / 1000) - 30, status: "healthy", latencyMs: 18, cpuPercent: 1.2 },
+      { at: Math.floor(Date.now() / 1000), status: "healthy", latencyMs: 12, cpuPercent: 1.5 },
+    ],
     resources: { cpuPercent: 1.5, memoryBytes: 100 * 1024 * 1024 },
     startTime: Math.floor(Date.now() / 1000) - 300,
     access: "full",

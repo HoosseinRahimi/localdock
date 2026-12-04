@@ -90,6 +90,21 @@ describe("dashboard tab store", () => {
     expect(useUiStore.getState().page).toBe("settings");
   });
 
+  it("restores the active dashboard tab after a shell reload", async () => {
+    const id = useUiStore.getState().openDashboard({
+      url: "http://127.0.0.1:9/",
+      serviceId: "a",
+      title: "A",
+      maxTabs: 5,
+    });
+    await useUiStore.persist.rehydrate();
+    const persisted = useUiStore.getState();
+    expect(persisted.tabs.map((tab) => tab.id)).toContain(id);
+    // Without a persisted active tab, DashboardHost never mounts and leftover
+    // native surfaces keep painting above the shell.
+    expect(persisted.activeTabId).toBe(id);
+  });
+
   it("closes every dashboard tab", () => {
     useUiStore
       .getState()

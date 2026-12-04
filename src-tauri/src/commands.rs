@@ -9,9 +9,9 @@ use crate::error::{ApiError, ApiResult};
 use crate::models::{
     ActionResult, AppInfo, BootstrapState, ContainerActionRequest, DashboardBounds,
     DashboardSession, DiscoveryEventReason, DiscoverySnapshot, DockerContainer, ForceStopRequest,
-    ManagedLogEvent, ManagedLogs, ManagedService, ManagedServiceInput, ProcessDetails, ProcessInfo,
-    ProviderStatus, ServiceMetadata, Settings, StopProcessRequest, WslDistribution,
-    EVENT_SETTINGS_UPDATED,
+    ImportReport, ManagedLogEvent, ManagedLogs, ManagedService, ManagedServiceBundle,
+    ManagedServiceInput, ProcessDetails, ProcessInfo, ProviderStatus, ServiceMetadata, Settings,
+    StopProcessRequest, WslDistribution, EVENT_SETTINGS_UPDATED,
 };
 use crate::processes::{self, ProcessSampler, ProcessUniverse};
 use crate::providers::ProviderManager;
@@ -319,6 +319,78 @@ pub async fn start_all_managed_services(
 #[tauri::command]
 pub async fn stop_all_managed_services(state: State<'_, AppState>) -> ApiResult<Vec<ActionResult>> {
     let results = state.managed.stop_all().await;
+    refresh_after_action(state.engine.clone());
+    Ok(results
+        .into_iter()
+        .map(|result| match result {
+            Ok(service) => ActionResult {
+                ok: true,
+                message: format!("{} is stopped.", service.definition.name),
+                process_exited: Some(true),
+            },
+            Err(error) => ActionResult {
+                ok: false,
+                message: error.message,
+                process_exited: None,
+            },
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub fn export_managed_services(state: State<'_, AppState>) -> ApiResult<String> {
+    let bundle = state.managed.export();
+    Ok(serde_json::to_string_pretty(&bundle)?)
+}
+
+#[tauri::command]
+pub fn import_managed_services(
+    state: State<'_, AppState>,
+    json: String,
+) -> ApiResult<ImportReport> {
+    if json.len() > 1_000_000 {
+        return Err(ApiError::validation(
+            "The import payload is larger than 1 MB.",
+        ));
+    }
+    let bundle: ManagedServiceBundle = serde_json::from_str(&json).map_err(|error| {
+        ApiError::validation(format!("This is not a LocalDock export: {error}"))
+    })?;
+    let report = state.managed.import(bundle);
+    refresh_after_action(state.engine.clone());
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn start_managed_group(
+    state: State<'_, AppState>,
+    group: String,
+) -> ApiResult<Vec<ActionResult>> {
+    let results = state.managed.start_group(&group).await;
+    refresh_after_action(state.engine.clone());
+    Ok(results
+        .into_iter()
+        .map(|result| match result {
+            Ok(service) => ActionResult {
+                ok: true,
+                message: format!("{} is running.", service.definition.name),
+                process_exited: None,
+            },
+            Err(error) => ActionResult {
+                ok: false,
+                message: error.message,
+                process_exited: None,
+            },
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn stop_managed_group(
+    state: State<'_, AppState>,
+    group: String,
+) -> ApiResult<Vec<ActionResult>> {
+    let results = state.managed.stop_group(&group).await;
     refresh_after_action(state.engine.clone());
     Ok(results
         .into_iter()

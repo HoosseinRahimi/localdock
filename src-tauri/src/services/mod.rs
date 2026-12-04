@@ -12,9 +12,10 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::error::{ApiError, ApiResult};
 use crate::models::{
-    EnvVarInfo, HealthInfo, HealthStatus, LogEntry, ManagedLogEvent, ManagedLogs, ManagedRuntime,
-    ManagedService, ManagedServiceDefinition, ManagedServiceInput, ManagedState, Settings,
-    ShutdownStrategy, EVENT_MANAGED_LOG, EVENT_MANAGED_UPDATED,
+    EnvVarInfo, EnvVarInput, HealthInfo, HealthStatus, ImportReport, LogEntry, ManagedLogEvent,
+    ManagedLogs, ManagedRuntime, ManagedService, ManagedServiceBundle, ManagedServiceDefinition,
+    ManagedServiceInput, ManagedState, RestartPolicy, Settings, ShutdownStrategy, EVENT_MANAGED_LOG,
+    EVENT_MANAGED_UPDATED,
 };
 use crate::storage::{SecretStore, Store};
 use crate::util::{now_rfc3339, parse_rfc3339, redact_values, safe_label};
@@ -162,6 +163,79 @@ impl ManagedManager {
             })
             .unwrap_or(0);
         (total, running)
+    }
+
+    /// Export every definition. Secret values are never included; only the key
+    /// and the "has value" marker survive, so the operator re-enters them.
+    pub fn export(&self) -> ManagedServiceBundle {
+        ManagedServiceBundle {
+            version: 1,
+            exported_at: now_rfc3339(),
+            services: self
+                .snapshot()
+                .into_iter()
+                .map(|service| service.definition)
+                .collect(),
+        }
+    }
+
+    /// Import definitions from a bundle. Services whose name already exists are
+    /// skipped, dependencies are remapped onto the new ids, and one failing
+    /// definition never aborts the rest of the import.
+    pub fn import(&self, bundle: ManagedServiceBundle) -> ImportReport {
+        let mut report = ImportReport::new();
+        let mut created: Vec<(String, ManagedServiceDefinition)> = Vec::new();
+        let mut remapped: HashMap<String, String> = HashMap::new();
+        for definition in bundle.services {
+            let duplicate = self
+                .definitions
+                .lock()
+                .map(|existing| {
+                    existing
+                        .values()
+                        .any(|service| service.name.eq_ignore_ascii_case(&definition.name))
+                })
+                .unwrap_or(false);
+            if duplicate {
+                report.skipped.push(definition.name);
+                continue;
+            }
+            let name = definition.name.clone();
+            match self.create(input_from_definition(&definition)) {
+                Ok(service) => {
+                    remapped.insert(definition.id.clone(), service.definition.id.clone());
+                    created.push((service.definition.id, definition));
+                    report.created.push(name);
+                }
+                Err(error) => report.errors.push(format!("{name}: {}", error.message)),
+            }
+        }
+        for (new_id, definition) in created {
+            if definition.startup_dependencies.is_empty() {
+                continue;
+            }
+            let mapped = definition
+                .startup_dependencies
+                .iter()
+                .filter_map(|old| remapped.get(old).cloned())
+                .collect::<Vec<_>>();
+            if mapped.len() == definition.startup_dependencies.len() {
+                let mut input = input_from_definition(&definition);
+                input.startup_dependencies = mapped;
+                if let Err(error) = self.update(&new_id, input) {
+                    report.errors.push(format!(
+                        "{}: startup dependencies were not linked ({})",
+                        definition.name, error.message
+                    ));
+                }
+            } else {
+                report.errors.push(format!(
+                    "{}: some startup dependencies were not part of the bundle and were dropped.",
+                    definition.name
+                ));
+            }
+        }
+        report
     }
 
     pub fn get(&self, id: &str) -> ApiResult<ManagedService> {
@@ -547,6 +621,23 @@ impl ManagedManager {
                     "system",
                     format!("Sent WM_CLOSE to {windows} top-level window(s)."),
                 );
+                if windows == 0 {
+                    // Console tools launched with CREATE_NO_WINDOW have no window to
+                    // close, but LocalDock created them in their own process group,
+                    // so CTRL_BREAK is still addressable. This mirrors the graceful
+                    // path used for discovered processes.
+                    let sent = crate::winapi::request_console_break(pid);
+                    self.append_log(
+                        id,
+                        "system",
+                        if sent {
+                            "No window was found; sent CTRL_BREAK to the process group.".to_string()
+                        } else {
+                            "No window was found and the process has no addressable console."
+                                .to_string()
+                        },
+                    );
+                }
             }
             ShutdownStrategy::ConsoleBreak => {
                 let sent = crate::winapi::request_console_break(pid);
@@ -642,6 +733,45 @@ impl ManagedManager {
             results.push(self.stop(&id, false, false).await);
         }
         results
+    }
+
+    /// Start every service that belongs to `group` (case-insensitive).
+    pub async fn start_group(self: &Arc<Self>, group: &str) -> Vec<ApiResult<ManagedService>> {
+        let mut results = Vec::new();
+        for id in self.group_members(group) {
+            results.push(self.start(&id).await);
+        }
+        results
+    }
+
+    pub async fn stop_group(self: &Arc<Self>, group: &str) -> Vec<ApiResult<ManagedService>> {
+        let mut results = Vec::new();
+        for id in self.group_members(group) {
+            results.push(self.stop(&id, false, false).await);
+        }
+        results
+    }
+
+    fn group_members(&self, group: &str) -> Vec<String> {
+        let mut ids = self
+            .definitions
+            .lock()
+            .map(|definitions| {
+                definitions
+                    .values()
+                    .filter(|definition| {
+                        definition
+                            .group
+                            .as_deref()
+                            .map(|value| value.eq_ignore_ascii_case(group))
+                            .unwrap_or(false)
+                    })
+                    .map(|definition| definition.id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        ids.sort();
+        ids
     }
 
     pub async fn start_auto_services(self: &Arc<Self>) {
@@ -893,6 +1023,11 @@ impl ManagedManager {
                 }
             }
         }
+        let group = input
+            .group
+            .as_deref()
+            .map(|group| safe_label(group, "", 48))
+            .filter(|group| !group.is_empty());
         let definition = ManagedServiceDefinition {
             id,
             name,
@@ -907,6 +1042,9 @@ impl ManagedManager {
             startup_timeout_secs: input.startup_timeout_secs.clamp(1, 600),
             shutdown_strategy: input.shutdown_strategy,
             auto_start: input.auto_start,
+            group,
+            restart_policy: input.restart_policy,
+            max_restart_attempts: input.max_restart_attempts.min(10),
             created_at: old
                 .map(|value| value.created_at.clone())
                 .unwrap_or_else(|| now.to_string()),
@@ -1100,11 +1238,7 @@ impl ManagedManager {
         tokio::spawn(async move {
             let mut lines = BufReader::new(reader).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let text = if line.len() > LOG_LINE_LIMIT {
-                    format!("{}… [truncated]", &line[..LOG_LINE_LIMIT])
-                } else {
-                    line
-                };
+                let text = truncate_log_line(line, LOG_LINE_LIMIT);
                 if let Some(manager) = manager.upgrade() {
                     manager.append_log(&service_id, stream, text);
                 } else {
@@ -1148,7 +1282,7 @@ impl ManagedManager {
         });
     }
 
-    fn on_exit(&self, id: &str, exit_code: Option<i32>) {
+    fn on_exit(self: &Arc<Self>, id: &str, exit_code: Option<i32>) {
         let intentional = self
             .intentional_stops
             .lock()
@@ -1204,6 +1338,105 @@ impl ManagedManager {
                 ))
                 .show();
         }
+        self.schedule_restart(id, exit_code, intentional);
+    }
+
+    /// Apply the definition's restart policy after an unexpected exit. The delay
+    /// grows with each consecutive attempt and the budget is refilled once the
+    /// service has been running healthily for a minute.
+    fn schedule_restart(self: &Arc<Self>, id: &str, exit_code: Option<i32>, intentional: bool) {
+        let definition = match self
+            .definitions
+            .lock()
+            .ok()
+            .and_then(|definitions| definitions.get(id).cloned())
+        {
+            Some(definition) => definition,
+            None => return,
+        };
+        if intentional {
+            self.set_runtime(id, |runtime| runtime.restart_attempts = 0);
+            return;
+        }
+        if definition.restart_policy != RestartPolicy::OnFailure {
+            self.set_runtime(id, |runtime| runtime.restart_attempts = 0);
+            return;
+        }
+        let runtime = self.runtime_of(id);
+        if runtime.state != ManagedState::Failed {
+            return;
+        }
+        let attempts = runtime.restart_attempts;
+        let limit = definition.max_restart_attempts.min(10);
+        if limit == 0 || attempts >= limit {
+            self.append_log(
+                id,
+                "system",
+                format!(
+                    "Restart policy on-failure: giving up after {attempts} of {limit} attempts."
+                ),
+            );
+            self.set_runtime(id, |runtime| {
+                runtime.last_error = Some(format!(
+                    "Exited with code {} and the restart limit ({limit}) was reached.",
+                    exit_code
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "unknown".into())
+                ));
+            });
+            self.emit_updated();
+            return;
+        }
+        let delay = restart_delay_seconds(attempts);
+        self.set_runtime(id, |runtime| {
+            runtime.restart_attempts = attempts + 1;
+            runtime.last_error = Some(format!(
+                "Restarting in {delay}s (attempt {} of {limit}).",
+                attempts + 1
+            ));
+        });
+        self.append_log(
+            id,
+            "system",
+            format!(
+                "Restart policy on-failure: retrying in {delay}s (attempt {} of {limit}).",
+                attempts + 1
+            ),
+        );
+        self.emit_updated();
+
+        let manager = self.clone();
+        let service_id = id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let current = manager.runtime_of(&service_id);
+            if current.state != ManagedState::Failed || current.pid.is_some() {
+                // The user stopped or restarted the service in the meantime.
+                return;
+            }
+            match manager.start(&service_id).await {
+                Ok(service) => {
+                    if service.runtime.state != ManagedState::Running {
+                        return;
+                    }
+                    // Refill the restart budget once the service stays up.
+                    let started_pid = service.runtime.pid;
+                    let manager = manager.clone();
+                    let id = service_id.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        let runtime = manager.runtime_of(&id);
+                        if runtime.state == ManagedState::Running && runtime.pid == started_pid {
+                            manager.set_runtime(&id, |runtime| runtime.restart_attempts = 0);
+                        }
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(service = %service_id, %error, "automatic restart failed");
+                    manager.schedule_restart(&service_id, None, false);
+                }
+            }
+        });
     }
 
     fn finish_stop(&self, id: &str, exit_code: Option<i32>) {
@@ -1292,6 +1525,13 @@ impl ManagedManager {
         Ok(())
     }
 
+    fn runtime_of(&self, id: &str) -> ManagedRuntime {
+        self.runtimes
+            .lock()
+            .map(|runtimes| runtimes.get(id).cloned().unwrap_or_default())
+            .unwrap_or_default()
+    }
+
     fn display_name(&self, id: &str) -> String {
         self.definitions
             .lock()
@@ -1311,6 +1551,59 @@ struct LaunchSpec {
     working_directory: PathBuf,
     environment: Vec<(String, String)>,
     secret_values: Vec<String>,
+}
+
+/// Exponential backoff for automatic restarts: 1, 2, 4, 8, 16, then 30 seconds.
+fn restart_delay_seconds(attempt: u32) -> u64 {
+    1u64.checked_shl(attempt.min(5)).unwrap_or(30).min(30)
+}
+
+/// Convert a stored definition back into editor input for import and re-linking.
+fn input_from_definition(definition: &ManagedServiceDefinition) -> ManagedServiceInput {
+    ManagedServiceInput {
+        name: definition.name.clone(),
+        project_directory: definition.project_directory.clone(),
+        executable: definition.executable.clone(),
+        arguments: definition.arguments.clone(),
+        environment: definition
+            .environment
+            .iter()
+            .map(|variable| EnvVarInput {
+                key: variable.key.clone(),
+                // Secret values never travel between machines.
+                value: if variable.is_secret {
+                    None
+                } else {
+                    variable.value.clone()
+                },
+                is_secret: variable.is_secret,
+            })
+            .collect(),
+        working_directory: definition.working_directory.clone(),
+        expected_port: definition.expected_port,
+        health_check_url: definition.health_check_url.clone(),
+        startup_dependencies: definition.startup_dependencies.clone(),
+        startup_timeout_secs: definition.startup_timeout_secs,
+        shutdown_strategy: definition.shutdown_strategy,
+        auto_start: definition.auto_start,
+        group: definition.group.clone(),
+        restart_policy: definition.restart_policy,
+        max_restart_attempts: definition.max_restart_attempts,
+    }
+}
+
+/// Truncate a captured log line at a UTF-8 character boundary. Slicing by byte
+/// length panics when the limit lands inside a multi-byte character, and the
+/// release profile aborts the whole application on a panic.
+fn truncate_log_line(line: String, limit: usize) -> String {
+    if line.len() <= limit {
+        return line;
+    }
+    let mut end = limit;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [truncated]", &line[..end])
 }
 
 fn normalize_directory(value: Option<&str>, label: &str) -> ApiResult<Option<String>> {
@@ -1410,6 +1703,16 @@ mod tests {
         assert!(validate_no_shell("C:\\Windows\\System32\\cmd.exe").is_err());
         assert!(validate_no_shell("powershell").is_err());
         assert!(validate_no_shell("C:\\Program Files\\nodejs\\node.exe").is_ok());
+    }
+
+    #[test]
+    fn long_log_lines_are_truncated_on_char_boundaries() {
+        // "é" is two bytes, so a limit that lands mid-character must not panic.
+        let line = "é".repeat(LOG_LINE_LIMIT);
+        let truncated = truncate_log_line(line, LOG_LINE_LIMIT);
+        assert!(truncated.ends_with("… [truncated]"));
+        assert!(truncated.len() <= LOG_LINE_LIMIT + "… [truncated]".len());
+        assert_eq!(truncate_log_line("short".into(), LOG_LINE_LIMIT), "short");
     }
 
     #[test]

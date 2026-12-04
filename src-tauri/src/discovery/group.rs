@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::models::{
-    BindScope, ConflictHolder, IpFamily, ListenerEndpoint, PortConflict, ProcessInfo,
+    BindScope, ConflictHolder, IpFamily, ListenerEndpoint, PortConflict, ProcessInfo, Transport,
 };
 use crate::util::stable_hash;
 use crate::winapi::RawListener;
@@ -10,23 +10,25 @@ use crate::winapi::RawListener;
 pub struct ServiceDraft {
     pub pid: u32,
     pub port: u16,
+    pub transport: Transport,
     pub raw: Vec<RawListener>,
     pub listeners: Vec<ListenerEndpoint>,
 }
 
-/// Group listeners by owning PID and port. IPv4 + IPv6 rows for the same service
-/// become one logical service while keeping every bind endpoint for display.
+/// Group listeners by owning PID, port and transport. IPv4 + IPv6 rows for the
+/// same service become one logical service while keeping every bind endpoint for
+/// display; a TCP and a UDP socket on one port stay separate.
 pub fn group_windows_listeners(listeners: Vec<RawListener>) -> Vec<ServiceDraft> {
-    let mut grouped: BTreeMap<(u32, u16), Vec<RawListener>> = BTreeMap::new();
+    let mut grouped: BTreeMap<(u32, u16, Transport), Vec<RawListener>> = BTreeMap::new();
     for listener in listeners {
         grouped
-            .entry((listener.pid, listener.port))
+            .entry((listener.pid, listener.port, listener.transport))
             .or_default()
             .push(listener);
     }
     let mut drafts = grouped
         .into_iter()
-        .map(|((pid, port), raw)| {
+        .map(|((pid, port, transport), raw)| {
             let mut endpoints = raw
                 .iter()
                 .map(|listener| ListenerEndpoint {
@@ -34,20 +36,28 @@ pub fn group_windows_listeners(listeners: Vec<RawListener>) -> Vec<ServiceDraft>
                     port: listener.port,
                     family: listener.family,
                     scope: listener.scope,
-                    protocol: "tcp".into(),
+                    protocol: listener.transport.as_str().to_string(),
                 })
                 .collect::<Vec<_>>();
             sort_listeners(&mut endpoints);
             ServiceDraft {
                 pid,
                 port,
+                transport,
                 raw,
                 listeners: endpoints,
             }
         })
         .collect::<Vec<_>>();
-    drafts.sort_by_key(|draft| (draft.port, draft.pid));
+    drafts.sort_by_key(|draft| (draft.port, transport_rank(draft.transport), draft.pid));
     drafts
+}
+
+fn transport_rank(transport: Transport) -> u8 {
+    match transport {
+        Transport::Tcp => 0,
+        Transport::Udp => 1,
+    }
 }
 
 pub fn sort_listeners(listeners: &mut Vec<ListenerEndpoint>) {
@@ -76,7 +86,12 @@ pub fn scope_rank(scope: BindScope) -> u8 {
     }
 }
 
-pub fn windows_fingerprint(process: Option<&ProcessInfo>, pid: u32, port: u16) -> String {
+pub fn windows_fingerprint(
+    process: Option<&ProcessInfo>,
+    pid: u32,
+    port: u16,
+    transport: Transport,
+) -> String {
     let identity = process
         .map(|process| {
             process
@@ -87,7 +102,10 @@ pub fn windows_fingerprint(process: Option<&ProcessInfo>, pid: u32, port: u16) -
                 .to_ascii_lowercase()
         })
         .unwrap_or_else(|| format!("pid-{pid}-unknown"));
-    format!("windows:{}", stable_hash(&format!("{identity}|{port}")))
+    format!(
+        "windows:{}",
+        stable_hash(&format!("{identity}|{port}|{}", transport.as_str()))
+    )
 }
 
 pub fn provider_fingerprint(stable_key: &str) -> String {
@@ -103,14 +121,18 @@ pub fn build_conflicts(
     services: &[crate::models::DiscoveredService],
     expected_ports: &[(String, u16)],
 ) -> Vec<PortConflict> {
-    let mut by_port: BTreeMap<u16, Vec<&crate::models::DiscoveredService>> = BTreeMap::new();
+    let mut by_port: BTreeMap<(u16, String), Vec<&crate::models::DiscoveredService>> =
+        BTreeMap::new();
     for service in services {
-        for port in &service.ports {
-            by_port.entry(*port).or_default().push(service);
+        for listener in &service.listeners {
+            by_port
+                .entry((listener.port, listener.protocol.clone()))
+                .or_default()
+                .push(service);
         }
     }
     let mut conflicts = Vec::new();
-    for (port, holders) in &by_port {
+    for ((port, protocol), holders) in &by_port {
         let distinct: HashSet<&str> = holders.iter().map(|service| service.id.as_str()).collect();
         if distinct.len() > 1 {
             let mut seen = HashSet::new();
@@ -125,21 +147,23 @@ pub fn build_conflicts(
                 })
                 .collect::<Vec<_>>();
             conflicts.push(PortConflict {
-                id: format!("port-{port}-tcp"),
+                id: format!("port-{port}-{protocol}"),
                 port: *port,
-                protocol: "tcp".into(),
+                protocol: protocol.clone(),
                 holders: conflict_holders,
                 related_managed_service_ids: Vec::new(),
                 severity: "error".into(),
                 message: format!(
-                    "Port {port} has {} independent listeners. Services may be unreachable or unstable.",
+                    "Port {port}/{protocol} has {} independent listeners. Services may be unreachable or unstable.",
                     distinct.len()
                 ),
             });
         }
     }
     for (managed_id, port) in expected_ports {
-        let holders = by_port.get(port);
+        // Managed services are TCP executables; a UDP socket on the same number
+        // is a different endpoint and not a conflict.
+        let holders = by_port.get(&(*port, "tcp".to_string()));
         let Some(holders) = holders else {
             continue;
         };
@@ -174,11 +198,13 @@ pub fn build_conflicts(
     conflicts.sort_by(|a, b| {
         (
             a.port,
+            a.protocol.as_str(),
             a.severity != "error",
             &a.related_managed_service_ids,
         )
             .cmp(&(
                 b.port,
+                b.protocol.as_str(),
                 b.severity != "error",
                 &b.related_managed_service_ids,
             ))
@@ -227,6 +253,14 @@ mod tests {
             port,
             family,
             scope: BindScope::Loopback,
+            transport: Transport::Tcp,
+        }
+    }
+
+    fn raw_udp(pid: u32, address: &str, port: u16, family: IpFamily) -> RawListener {
+        RawListener {
+            transport: Transport::Udp,
+            ..raw(pid, address, port, family)
         }
     }
 
@@ -260,6 +294,7 @@ mod tests {
             title: None,
             http_status: None,
             health: HealthInfo::default(),
+            history: vec![],
             resources: None,
             start_time: None,
             access: AccessLevel::Full,
@@ -292,6 +327,26 @@ mod tests {
             raw(2, "127.0.0.2", 3000, IpFamily::Ipv4),
         ]);
         assert_eq!(drafts.len(), 2);
+    }
+
+    #[test]
+    fn keeps_tcp_and_udp_on_one_port_separate() {
+        let drafts = group_windows_listeners(vec![
+            raw(10, "0.0.0.0", 5353, IpFamily::Ipv4),
+            raw_udp(10, "0.0.0.0", 5353, IpFamily::Ipv4),
+        ]);
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(drafts[0].transport, Transport::Tcp);
+        assert_eq!(drafts[1].transport, Transport::Udp);
+        assert_eq!(drafts[1].listeners[0].protocol, "udp");
+    }
+
+    #[test]
+    fn tcp_and_udp_on_one_port_are_not_a_conflict() {
+        let mut udp = service("b", 3000, 2);
+        udp.listeners[0].protocol = "udp".into();
+        let conflicts = build_conflicts(&[service("a", 3000, 1), udp], &[]);
+        assert!(conflicts.is_empty());
     }
 
     #[test]
@@ -344,9 +399,10 @@ mod tests {
             managed_service_id: None,
             child_pids: vec![],
         };
-        let one = windows_fingerprint(Some(&process), 1, 3000);
+        let one = windows_fingerprint(Some(&process), 1, 3000, Transport::Tcp);
         let mut other = process;
         other.pid = 2;
-        assert_eq!(one, windows_fingerprint(Some(&other), 2, 3000));
+        assert_eq!(one, windows_fingerprint(Some(&other), 2, 3000, Transport::Tcp));
+        assert_ne!(one, windows_fingerprint(Some(&other), 2, 3000, Transport::Udp));
     }
 }

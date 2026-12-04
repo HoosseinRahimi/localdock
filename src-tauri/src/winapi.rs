@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, BOOL, HANDLE, HWND, LPARAM};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, GetExtendedUdpTable, TCP_TABLE_OWNER_PID_LISTENER, UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows_sys::Win32::System::Console::{
@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
 };
 
-use crate::models::{BindScope, IpFamily};
+use crate::models::{BindScope, IpFamily, Transport};
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const MIB_TCP_STATE_LISTEN: u32 = 2;
@@ -40,6 +40,7 @@ pub struct RawListener {
     pub port: u16,
     pub family: IpFamily,
     pub scope: BindScope,
+    pub transport: Transport,
 }
 
 #[repr(C)]
@@ -63,6 +64,24 @@ struct Tcp6Row {
     remote_scope: u32,
     remote_port: u32,
     state: u32,
+    pid: u32,
+}
+
+/// UDP tables carry no connection state: every row is a bound endpoint.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Udp4Row {
+    local_addr: u32,
+    local_port: u32,
+    pid: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Udp6Row {
+    local_addr: [u8; 16],
+    local_scope: u32,
+    local_port: u32,
     pid: u32,
 }
 
@@ -109,6 +128,50 @@ unsafe fn tcp_table(family: u32, table_class: i32) -> Result<Vec<u8>, u32> {
     Err(result)
 }
 
+unsafe fn udp_table(family: u32, table_class: i32) -> Result<Vec<u8>, u32> {
+    let mut size: u32 = 0;
+    let mut result =
+        GetExtendedUdpTable(std::ptr::null_mut(), &mut size, 0, family, table_class, 0);
+    if result != ERROR_INSUFFICIENT_BUFFER && result != 0 {
+        return Err(result);
+    }
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    for _ in 0..3 {
+        let mut buffer = vec![0u8; size as usize];
+        result = GetExtendedUdpTable(
+            buffer.as_mut_ptr() as *mut c_void,
+            &mut size,
+            0,
+            family,
+            table_class,
+            0,
+        );
+        if result == 0 {
+            buffer.truncate(size as usize);
+            return Ok(buffer);
+        }
+        if result != ERROR_INSUFFICIENT_BUFFER {
+            return Err(result);
+        }
+    }
+    Err(result)
+}
+
+/// Every listening endpoint LocalDock can attribute: TCP first (authoritative),
+/// then UDP. A UDP failure degrades to TCP-only discovery instead of hiding it.
+pub fn enumerate_listeners() -> Result<Vec<RawListener>, String> {
+    let mut listeners = enumerate_tcp_listeners()?;
+    match enumerate_udp_listeners() {
+        Ok(mut udp) => listeners.append(&mut udp),
+        Err(error) => {
+            tracing::debug!(%error, "UDP endpoint enumeration failed; continuing with TCP only");
+        }
+    }
+    Ok(listeners)
+}
+
 /// Enumerate TCP LISTEN sockets using the Windows IP Helper API. This is the
 /// authoritative source: there is no port scan.
 pub fn enumerate_tcp_listeners() -> Result<Vec<RawListener>, String> {
@@ -137,6 +200,7 @@ pub fn enumerate_tcp_listeners() -> Result<Vec<RawListener>, String> {
                     port,
                     family: IpFamily::Ipv4,
                     scope: scope_for(address),
+                    transport: Transport::Tcp,
                 });
             }
         }
@@ -166,6 +230,7 @@ pub fn enumerate_tcp_listeners() -> Result<Vec<RawListener>, String> {
                     port,
                     family: IpFamily::Ipv6,
                     scope: scope_for(address),
+                    transport: Transport::Tcp,
                 });
             }
         }
@@ -173,6 +238,78 @@ pub fn enumerate_tcp_listeners() -> Result<Vec<RawListener>, String> {
 
     // The tables may contain duplicated bindings (for example dual-stack
     // sockets); de-duplicate exact entries while preserving first-seen order.
+    let mut seen = std::collections::HashSet::new();
+    listeners.retain(|listener| {
+        seen.insert((
+            listener.pid,
+            listener.port,
+            listener.address,
+            listener.family == IpFamily::Ipv6,
+            listener.transport,
+        ))
+    });
+    Ok(listeners)
+}
+
+/// Enumerate bound UDP endpoints. UDP has no connection state, so every row of
+/// the owner table is an endpoint; system-owned rows (PID 0) are dropped because
+/// they cannot be attributed to an executable.
+pub fn enumerate_udp_listeners() -> Result<Vec<RawListener>, String> {
+    let mut listeners = Vec::new();
+    let v4 = unsafe { udp_table(AF_INET as u32, UDP_TABLE_OWNER_PID) }
+        .map_err(|code| format!("GetExtendedUdpTable(AF_INET) failed with Win32 error {code}"))?;
+    if v4.len() >= 4 {
+        let count = u32::from_ne_bytes([v4[0], v4[1], v4[2], v4[3]]) as usize;
+        let row_size = std::mem::size_of::<Udp4Row>();
+        if count <= 1_000_000 && 4 + count.saturating_mul(row_size) <= v4.len() {
+            for index in 0..count {
+                let row = unsafe {
+                    std::ptr::read_unaligned(v4.as_ptr().add(4 + index * row_size) as *const Udp4Row)
+                };
+                let port = u16::from_be((row.local_port & 0xffff) as u16);
+                if port == 0 || row.pid == 0 {
+                    continue;
+                }
+                let address = IpAddr::V4(Ipv4Addr::from(u32::from_be(row.local_addr)));
+                listeners.push(RawListener {
+                    pid: row.pid,
+                    address,
+                    port,
+                    family: IpFamily::Ipv4,
+                    scope: scope_for(address),
+                    transport: Transport::Udp,
+                });
+            }
+        }
+    }
+
+    let v6 = unsafe { udp_table(AF_INET6 as u32, UDP_TABLE_OWNER_PID) }
+        .map_err(|code| format!("GetExtendedUdpTable(AF_INET6) failed with Win32 error {code}"))?;
+    if v6.len() >= 4 {
+        let count = u32::from_ne_bytes([v6[0], v6[1], v6[2], v6[3]]) as usize;
+        let row_size = std::mem::size_of::<Udp6Row>();
+        if count <= 1_000_000 && 4 + count.saturating_mul(row_size) <= v6.len() {
+            for index in 0..count {
+                let row = unsafe {
+                    std::ptr::read_unaligned(v6.as_ptr().add(4 + index * row_size) as *const Udp6Row)
+                };
+                let port = u16::from_be((row.local_port & 0xffff) as u16);
+                if port == 0 || row.pid == 0 {
+                    continue;
+                }
+                let address = IpAddr::V6(Ipv6Addr::from(row.local_addr));
+                listeners.push(RawListener {
+                    pid: row.pid,
+                    address,
+                    port,
+                    family: IpFamily::Ipv6,
+                    scope: scope_for(address),
+                    transport: Transport::Udp,
+                });
+            }
+        }
+    }
+
     let mut seen = std::collections::HashSet::new();
     listeners.retain(|listener| {
         seen.insert((
@@ -343,7 +480,21 @@ mod tests {
         for listener in listeners {
             assert_ne!(listener.port, 0);
             assert!(listener.pid > 0);
+            assert_eq!(listener.transport, Transport::Tcp);
         }
+    }
+
+    #[test]
+    fn udp_endpoints_are_attributed_and_typed() {
+        // The UDP table may only contain system-owned rows on a CI runner, so this
+        // asserts the parse path is sound rather than a specific endpoint count.
+        let listeners = enumerate_udp_listeners().expect("UDP enumeration should work");
+        for listener in listeners {
+            assert_ne!(listener.port, 0);
+            assert!(listener.pid > 0);
+            assert_eq!(listener.transport, Transport::Udp);
+        }
+        assert!(enumerate_listeners().is_ok());
     }
 
     #[test]

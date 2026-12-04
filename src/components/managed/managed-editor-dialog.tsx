@@ -20,6 +20,7 @@ import type {
   EnvVarInput,
   ManagedService,
   ManagedServiceInput,
+  RestartPolicy,
   ShutdownStrategy,
 } from "@/lib/types";
 
@@ -62,6 +63,9 @@ export function ManagedEditorDialog({
   const [shutdownStrategy, setShutdownStrategy] =
     useState<ShutdownStrategy>("window-close");
   const [autoStart, setAutoStart] = useState(false);
+  const [group, setGroup] = useState("");
+  const [restartPolicy, setRestartPolicy] = useState<RestartPolicy>("never");
+  const [maxRestartAttempts, setMaxRestartAttempts] = useState("3");
   const [environment, setEnvironment] = useState<EnvRow[]>([]);
   const queryClient = useQueryClient();
 
@@ -79,6 +83,9 @@ export function ManagedEditorDialog({
     setStartupTimeout(String(definition?.startupTimeoutSecs ?? 30));
     setShutdownStrategy(definition?.shutdownStrategy ?? "window-close");
     setAutoStart(definition?.autoStart ?? false);
+    setGroup(definition?.group ?? "");
+    setRestartPolicy(definition?.restartPolicy ?? "never");
+    setMaxRestartAttempts(String(definition?.maxRestartAttempts ?? 3));
     setEnvironment(
       definition?.environment.map((variable) => ({
         key: variable.key,
@@ -153,6 +160,9 @@ export function ManagedEditorDialog({
       startupTimeoutSecs: Math.min(600, Math.max(1, Number(startupTimeout) || 30)),
       shutdownStrategy,
       autoStart,
+      group: group.trim() || null,
+      restartPolicy,
+      maxRestartAttempts: Math.min(10, Math.max(0, Number(maxRestartAttempts) || 0)),
     };
     mutation.mutate(input);
   };
@@ -299,6 +309,37 @@ export function ManagedEditorDialog({
                 </div>
               </div>
               <Switch checked={autoStart} onCheckedChange={setAutoStart} />
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Field label="Group / project" hint="Start and stop related services together">
+                <Input
+                  value={group}
+                  onChange={(event) => setGroup(event.target.value)}
+                  placeholder="my-shop"
+                  maxLength={48}
+                  spellCheck={false}
+                />
+              </Field>
+              <Field label="Restart policy">
+                <Select
+                  value={restartPolicy}
+                  onChange={(event) => setRestartPolicy(event.target.value as RestartPolicy)}
+                >
+                  <option value="never">Never restart</option>
+                  <option value="on-failure">Restart on failure</option>
+                </Select>
+              </Field>
+              <Field label="Max restarts" hint="1s, 2s, 4s backoff">
+                <Input
+                  value={maxRestartAttempts}
+                  onChange={(event) =>
+                    setMaxRestartAttempts(event.target.value.replace(/\D/g, ""))
+                  }
+                  inputMode="numeric"
+                  disabled={restartPolicy !== "on-failure"}
+                />
+              </Field>
             </div>
 
             {dependenciesOptions.length ? (

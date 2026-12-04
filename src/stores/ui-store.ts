@@ -135,6 +135,10 @@ export const useUiStore = create<UiState>()(
         sidebarCollapsed: state.sidebarCollapsed,
         sidebarWidth: state.sidebarWidth,
         tabs: state.tabs.map((tab) => ({ ...tab, loading: true })),
+        // The active tab must survive a shell reload: without it the dashboard
+        // host never mounts, so leftover native WebView2 surfaces are never
+        // reconciled and keep painting above the HTML shell.
+        activeTabId: state.activeTabId,
         viewMode: state.viewMode,
       }),
     },

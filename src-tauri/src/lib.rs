@@ -177,6 +177,10 @@ pub fn run() {
             commands::restart_managed_service,
             commands::start_all_managed_services,
             commands::stop_all_managed_services,
+            commands::start_managed_group,
+            commands::stop_managed_group,
+            commands::export_managed_services,
+            commands::import_managed_services,
             commands::get_managed_logs,
             commands::get_all_managed_logs,
             commands::clear_managed_logs,
@@ -200,33 +204,46 @@ pub fn run() {
         .expect("error while building LocalDock");
 
     app.run(|app_handle, event| {
-        if let RunEvent::ExitRequested { api, code, .. } = event {
+        if let RunEvent::ExitRequested { api, .. } = event {
             // Managed processes were launched by LocalDock; stop them gracefully
-            // before the application exits. `code.is_some()` is the exit we
-            // request after shutdown, so let that one through.
-            if code.is_none() && !EXIT_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+            // before the application exits. The exit `begin_shutdown` requests
+            // afterwards arrives with `EXIT_IN_PROGRESS` already set, so that one
+            // is let through.
+            if !EXIT_IN_PROGRESS.load(Ordering::SeqCst) {
                 api.prevent_exit();
-                let handle = app_handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    let managed = handle.state::<AppState>().managed.clone();
-                    let results = managed.stop_all().await;
-                    let failures = results.iter().filter(|result| result.is_err()).count();
-                    if failures > 0 {
-                        tracing::warn!(
-                            failures,
-                            total = results.len(),
-                            "some managed services did not stop before exit"
-                        );
-                    } else {
-                        tracing::info!(
-                            total = results.len(),
-                            "managed services stopped before exit"
-                        );
-                    }
-                    handle.exit(0);
-                });
+                begin_shutdown(app_handle);
             }
         }
+    });
+}
+
+/// Stop every managed service gracefully and then exit.
+///
+/// Both the tray Quit item and the runtime exit request go through this path.
+/// Calling `AppHandle::exit` directly skips the `ExitRequested` cleanup, which
+/// left managed child processes running after LocalDock itself had quit.
+fn begin_shutdown(app: &tauri::AppHandle) {
+    if EXIT_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let managed = handle.state::<AppState>().managed.clone();
+        let results = managed.stop_all().await;
+        let failures = results.iter().filter(|result| result.is_err()).count();
+        if failures > 0 {
+            tracing::warn!(
+                failures,
+                total = results.len(),
+                "some managed services did not stop before exit"
+            );
+        } else {
+            tracing::info!(
+                total = results.len(),
+                "managed services stopped before exit"
+            );
+        }
+        handle.exit(0);
     });
 }
 
@@ -267,7 +284,7 @@ fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 });
                 let _ = app.emit(EVENT_REFRESH_REQUESTED, ());
             }
-            "quit" => app.exit(0),
+            "quit" => begin_shutdown(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

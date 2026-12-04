@@ -325,6 +325,9 @@ mod tests {
             startup_timeout_secs: 30,
             shutdown_strategy: ShutdownStrategy::WindowClose,
             auto_start: false,
+            group: None,
+            restart_policy: crate::models::RestartPolicy::Never,
+            max_restart_attempts: 3,
             created_at: now_rfc3339(),
             updated_at: now_rfc3339(),
         }

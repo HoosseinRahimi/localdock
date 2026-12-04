@@ -2,6 +2,8 @@ export type IpFamily = "ipv4" | "ipv6";
 export type BindScope = "loopback" | "any-interface" | "interface";
 export type AccessLevel = "full" | "limited" | "denied";
 export type ProcessAccess = "full" | "limited" | "denied";
+export type Transport = "tcp" | "udp";
+export type RestartPolicy = "never" | "on-failure";
 export type ServiceKind =
   | "web-dashboard"
   | "http-api"
@@ -89,6 +91,13 @@ export interface ResourceUsage {
   memoryBytes: number;
 }
 
+export interface HealthSample {
+  at: number;
+  status: HealthStatus;
+  latencyMs: number | null;
+  cpuPercent: number;
+}
+
 export interface DiscoveredService {
   id: string;
   fingerprint: string;
@@ -112,6 +121,7 @@ export interface DiscoveredService {
   title: string | null;
   httpStatus: number | null;
   health: HealthInfo;
+  history: HealthSample[];
   resources: ResourceUsage | null;
   startTime: number | null;
   access: AccessLevel;
@@ -242,6 +252,9 @@ export interface ManagedServiceDefinition {
   startupTimeoutSecs: number;
   shutdownStrategy: ShutdownStrategy;
   autoStart: boolean;
+  group: string | null;
+  restartPolicy: RestartPolicy;
+  maxRestartAttempts: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -255,6 +268,7 @@ export interface ManagedRuntime {
   lastError: string | null;
   health: HealthInfo;
   uptimeSeconds: number | null;
+  restartAttempts: number;
 }
 
 export interface ManagedService {
@@ -275,6 +289,15 @@ export interface ManagedServiceInput {
   startupTimeoutSecs: number;
   shutdownStrategy: ShutdownStrategy;
   autoStart: boolean;
+  group?: string | null;
+  restartPolicy: RestartPolicy;
+  maxRestartAttempts: number;
+}
+
+export interface ImportReport {
+  created: string[];
+  skipped: string[];
+  errors: string[];
 }
 
 export interface Settings {

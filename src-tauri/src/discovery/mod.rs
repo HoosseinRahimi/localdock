@@ -2,7 +2,7 @@ pub mod classify;
 pub mod group;
 pub mod http_probe;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -13,10 +13,10 @@ use tauri_plugin_notification::NotificationExt;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::models::{
-    AccessLevel, DiscoveredService, DiscoveryEvent, DiscoveryEventReason, DiscoverySnapshot,
-    DiscoveryStats, Evidence, HealthInfo, HealthStatus, HttpProtocol, ListenerEndpoint,
-    ProcessInfo, ProviderCapabilities, ProviderStatus, ServiceKind, Settings,
-    EVENT_DISCOVERY_UPDATED,
+    AccessLevel, BindScope, DiscoveredService, DiscoveryEvent, DiscoveryEventReason,
+    DiscoverySnapshot, DiscoveryStats, Evidence, HealthInfo, HealthSample, HealthStatus,
+    HttpProtocol, ListenerEndpoint, ProcessInfo, ProviderCapabilities, ProviderStatus, ServiceKind,
+    Settings, Transport, EVENT_DISCOVERY_UPDATED,
 };
 use crate::processes::{aggregate_resources, enrich_with_managed, ProcessSampler, ProcessUniverse};
 use crate::providers::ProviderManager;
@@ -35,6 +35,9 @@ use self::http_probe::{build_client, probe, ProbeOutcome};
 const PROVIDER_WINDOWS: &str = "windows";
 const PROVIDER_DOCKER: &str = "docker";
 const PROVIDER_WSL: &str = "wsl";
+/// Health samples retained per service for the UI sparkline (~3 minutes at the
+/// default refresh interval).
+const HEALTH_HISTORY_LEN: usize = 32;
 
 pub struct DiscoveryEngine {
     app: AppHandle,
@@ -47,6 +50,9 @@ pub struct DiscoveryEngine {
     scan_lock: AsyncMutex<()>,
     first_seen: Mutex<HashMap<String, i64>>,
     known_fingerprints: Mutex<HashSet<String>>,
+    known_health: Mutex<HashMap<String, HealthStatus>>,
+    known_exposed: Mutex<HashSet<String>>,
+    health_history: Mutex<HashMap<String, VecDeque<HealthSample>>>,
     scans: AtomicU64,
 }
 
@@ -55,6 +61,7 @@ struct PendingService {
     fingerprint: String,
     id: String,
     port: u16,
+    transport: Transport,
     listeners: Vec<ListenerEndpoint>,
     pid: Option<u32>,
     process: Option<ProcessInfo>,
@@ -84,6 +91,9 @@ impl DiscoveryEngine {
             scan_lock: AsyncMutex::new(()),
             first_seen: Mutex::new(HashMap::new()),
             known_fingerprints: Mutex::new(HashSet::new()),
+            known_health: Mutex::new(HashMap::new()),
+            known_exposed: Mutex::new(HashSet::new()),
+            health_history: Mutex::new(HashMap::new()),
             scans: AtomicU64::new(0),
         })
     }
@@ -154,7 +164,7 @@ impl DiscoveryEngine {
         let sampler = self.sampler.clone();
         let universe_result =
             tokio::task::spawn_blocking(move || -> Result<ProcessUniverse, String> {
-                let listeners = winapi::enumerate_tcp_listeners()?;
+                let listeners = winapi::enumerate_listeners()?;
                 let mut sampler = sampler
                     .lock()
                     .map_err(|_| "Process sampler lock poisoned".to_string())?;
@@ -185,14 +195,16 @@ impl DiscoveryEngine {
         errors.extend(provider_scan.errors.clone());
         let provider_statuses = provider_scan.statuses;
 
-        let windows_by_port: HashMap<u16, Vec<usize>> =
-            pending
-                .iter()
-                .enumerate()
-                .fold(HashMap::new(), |mut map, (index, service)| {
-                    map.entry(service.port).or_default().push(index);
-                    map
-                });
+        // Provider services are TCP endpoints, so only Windows TCP rows can be
+        // relays or shadow them; UDP rows on the same number are unrelated.
+        let windows_by_port: HashMap<u16, Vec<usize>> = pending
+            .iter()
+            .enumerate()
+            .filter(|(_, service)| service.transport == Transport::Tcp)
+            .fold(HashMap::new(), |mut map, (index, service)| {
+                map.entry(service.port).or_default().push(index);
+                map
+            });
 
         let mut remove_windows: HashSet<usize> = HashSet::new();
         for provider_service in &provider_scan.services {
@@ -282,6 +294,7 @@ impl DiscoveryEngine {
                 fingerprint,
                 id,
                 port,
+                transport: Transport::Tcp,
                 listeners: provider_service.listeners,
                 pid: provider_service.pid,
                 process: None,
@@ -309,7 +322,9 @@ impl DiscoveryEngine {
                     pending
                         .iter()
                         .enumerate()
-                        .filter(|(_, service)| service.probe_allowed)
+                        .filter(|(_, service)| {
+                            service.probe_allowed && service.transport.is_http_capable()
+                        })
                         .map(|(index, service)| {
                             let client = client.clone();
                             let settings = settings_for_probes.clone();
@@ -344,7 +359,9 @@ impl DiscoveryEngine {
         for (index, service) in pending.iter().enumerate() {
             let outcome = outcomes[index].clone().unwrap_or_else(|| ProbeOutcome {
                 probed: false,
-                error: Some(if !probing_enabled {
+                error: Some(if !service.transport.is_http_capable() {
+                    "UDP endpoints are not probed over HTTP.".into()
+                } else if !probing_enabled {
                     "HTTP probing is disabled in settings.".into()
                 } else if !service.probe_allowed {
                     "HTTP attribution skipped to avoid misidentifying a shadowed listener.".into()
@@ -353,13 +370,24 @@ impl DiscoveryEngine {
                 }),
                 ..ProbeOutcome::default()
             });
-            let classification = classify(ClassifyInput {
+            let mut classification = classify(ClassifyInput {
                 process: service.process.as_ref(),
                 probe: &outcome,
                 port: service.port,
                 provider: &service.provider,
                 source_details: &service.source_details,
             });
+            if !service.transport.is_http_capable()
+                && matches!(
+                    classification.kind,
+                    ServiceKind::WebDashboard | ServiceKind::HttpApi | ServiceKind::DevServer
+                )
+            {
+                // Nothing can prove HTTP on a datagram endpoint.
+                classification.kind = ServiceKind::Infrastructure;
+                classification.framework = None;
+                classification.confidence = classification.confidence.min(0.35);
+            }
             let first_seen_at = *first_seen.entry(service.fingerprint.clone()).or_insert(now);
             let mut warnings = service.warnings.clone();
             warnings.extend(classification.warnings.clone());
@@ -384,6 +412,7 @@ impl DiscoveryEngine {
                 });
             let protocol = outcome.protocol.clone();
             let favorite_metadata = metadata_map.get(&service.fingerprint);
+            let history = self.record_health(&service.id, now, &health, resources.as_ref());
             let mut evidence = classification.evidence.clone();
             if service.provider == PROVIDER_DOCKER {
                 evidence.push(Evidence {
@@ -432,6 +461,7 @@ impl DiscoveryEngine {
                 title: classification.title,
                 http_status: outcome.status,
                 health,
+                history,
                 resources,
                 start_time: service
                     .process
@@ -466,6 +496,7 @@ impl DiscoveryEngine {
                 guard.extend(first_seen.clone());
             })
             .ok();
+        self.prune_health_history(pending.iter().map(|service| service.id.as_str()));
 
         services.sort_by(|a, b| {
             (a.primary_port, provider_rank(&a.provider), &a.name).cmp(&(
@@ -560,7 +591,8 @@ impl DiscoveryEngine {
             .into_iter()
             .map(|draft| {
                 let process = universe.by_pid.get(&draft.pid).cloned();
-                let fingerprint = windows_fingerprint(process.as_ref(), draft.pid, draft.port);
+                let fingerprint =
+                    windows_fingerprint(process.as_ref(), draft.pid, draft.port, draft.transport);
                 let start_time = process.as_ref().and_then(|process| process.start_time);
                 let id = windows_service_id(&fingerprint, draft.pid, start_time);
                 let mut warnings = Vec::new();
@@ -574,6 +606,7 @@ impl DiscoveryEngine {
                     fingerprint,
                     id,
                     port: draft.port,
+                    transport: draft.transport,
                     listeners: draft.listeners,
                     pid: Some(draft.pid),
                     process,
@@ -617,7 +650,54 @@ impl DiscoveryEngine {
         let is_initial =
             scan_index == 0 || matches!(reason, DiscoveryEventReason::Startup) || known.is_empty();
         known.extend(current);
-        if is_initial || new_services.is_empty() {
+        drop(known);
+
+        let (became_unhealthy, newly_exposed) = self.track_state_changes(snapshot);
+        if is_initial {
+            return;
+        }
+        if !became_unhealthy.is_empty() {
+            let names = became_unhealthy
+                .iter()
+                .take(3)
+                .map(|service| format!("{} :{}", service.name, service.primary_port))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = self
+                .app
+                .notification()
+                .builder()
+                .title("Service became unhealthy")
+                .body(if became_unhealthy.len() > 3 {
+                    format!("{} services: {names}, …", became_unhealthy.len())
+                } else {
+                    names
+                })
+                .show();
+        }
+        if !newly_exposed.is_empty() {
+            let names = newly_exposed
+                .iter()
+                .take(3)
+                .map(|service| format!("{} :{}", service.name, service.primary_port))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = self
+                .app
+                .notification()
+                .builder()
+                .title("Service exposed beyond loopback")
+                .body(if newly_exposed.len() > 3 {
+                    format!(
+                        "{} services now listen on a network interface: {names}, …",
+                        newly_exposed.len()
+                    )
+                } else {
+                    format!("Now reachable from the network: {names}")
+                })
+                .show();
+        }
+        if new_services.is_empty() {
             return;
         }
         let count = new_services.len();
@@ -642,6 +722,96 @@ impl DiscoveryEngine {
             .title("LocalDock discovered a service")
             .body(body)
             .show();
+    }
+
+    /// Compare this snapshot against the previous one and return the services
+    /// that newly turned unhealthy or newly became reachable beyond loopback.
+    /// State is updated on every scan so a notification fires once per change.
+    fn track_state_changes(
+        &self,
+        snapshot: &DiscoverySnapshot,
+    ) -> (Vec<DiscoveredService>, Vec<DiscoveredService>) {
+        let mut unhealthy = Vec::new();
+        let mut exposed = Vec::new();
+        if let Ok(mut health) = self.known_health.lock() {
+            let first = health.is_empty();
+            for service in &snapshot.services {
+                let status = service.health.status;
+                let previous = health.insert(service.fingerprint.clone(), status);
+                let is_bad = matches!(status, HealthStatus::Unhealthy);
+                // Only a healthy -> unhealthy transition is news; a service first
+                // seen unhealthy is already reported by its warnings.
+                if !first
+                    && is_bad
+                    && matches!(previous, Some(HealthStatus::Healthy | HealthStatus::Degraded))
+                {
+                    unhealthy.push(service.clone());
+                }
+            }
+            let live: HashSet<&str> = snapshot
+                .services
+                .iter()
+                .map(|service| service.fingerprint.as_str())
+                .collect();
+            health.retain(|fingerprint, _| live.contains(fingerprint.as_str()));
+        }
+        if let Ok(mut known) = self.known_exposed.lock() {
+            let first = known.is_empty() && self.scans.load(Ordering::Relaxed) <= 1;
+            let current: HashSet<String> = snapshot
+                .services
+                .iter()
+                .filter(|service| {
+                    service.listeners.iter().any(|listener| {
+                        matches!(
+                            listener.scope,
+                            BindScope::AnyInterface | BindScope::Interface
+                        )
+                    })
+                })
+                .map(|service| service.fingerprint.clone())
+                .collect();
+            if !first {
+                for service in &snapshot.services {
+                    if current.contains(&service.fingerprint) && !known.contains(&service.fingerprint)
+                    {
+                        exposed.push(service.clone());
+                    }
+                }
+            }
+            *known = current;
+        }
+        (unhealthy, exposed)
+    }
+
+    /// Append a sample to the service's ring buffer and return the current history.
+    fn record_health(
+        &self,
+        id: &str,
+        now: i64,
+        health: &HealthInfo,
+        resources: Option<&crate::models::ResourceUsage>,
+    ) -> Vec<HealthSample> {
+        let Ok(mut history) = self.health_history.lock() else {
+            return Vec::new();
+        };
+        let buffer = history.entry(id.to_string()).or_default();
+        buffer.push_back(HealthSample {
+            at: now,
+            status: health.status,
+            latency_ms: health.latency_ms,
+            cpu_percent: resources.map(|usage| usage.cpu_percent).unwrap_or(0.0),
+        });
+        while buffer.len() > HEALTH_HISTORY_LEN {
+            buffer.pop_front();
+        }
+        buffer.iter().cloned().collect()
+    }
+
+    fn prune_health_history<'a>(&self, live_ids: impl Iterator<Item = &'a str>) {
+        let live: HashSet<&str> = live_ids.collect();
+        if let Ok(mut history) = self.health_history.lock() {
+            history.retain(|id, _| live.contains(id.as_str()));
+        }
     }
 
     pub fn provider_statuses(&self) -> Vec<ProviderStatus> {

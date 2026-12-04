@@ -16,7 +16,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { ConfidenceBar, ServiceKindIcon } from "@/components/services/service-visuals";
+import { ConfidenceBar, ServiceKindIcon, Sparkline } from "@/components/services/service-visuals";
 import {
   frameworkLabel,
   healthMeta,
@@ -212,12 +212,15 @@ export function ServiceCard({
         </div>
       </div>
 
-      <div className="mt-2 flex items-center justify-between border-t border-border/40 pt-2">
+      <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/40 pt-2">
         <ConfidenceBar value={service.confidence} />
-        <span className={cn("flex items-center gap-1 text-[9px]", health.text)}>
-          <span className={cn("h-1 w-1 rounded-full", health.dot)} />
-          {health.label}
-        </span>
+        <div className="flex items-center gap-2">
+          <Sparkline history={service.history} />
+          <span className={cn("flex items-center gap-1 text-[9px]", health.text)}>
+            <span className={cn("h-1 w-1 rounded-full", health.dot)} />
+            {health.label}
+          </span>
+        </div>
       </div>
     </article>
   );

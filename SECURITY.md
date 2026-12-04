@@ -74,6 +74,10 @@ startup scripts run.
   UI additionally requires an acknowledgement and the exact process name.
 - PID reuse is mitigated by comparing process name and start time before termination.
 - Access level `denied` processes cannot be targeted.
+- Freeing a port from the Ports page is the same explicit stop flow: it requires the same
+  acknowledgement, refuses critical and denied processes, and is never automatic.
+- Automatic restarts apply only to `RestartPolicy::OnFailure` with a bounded attempt budget, and
+  never to a service the user stopped or a critical process.
 
 ### Secrets
 
@@ -83,6 +87,8 @@ startup scripts run.
 - Captured logs are redacted against known secret values and common credential patterns
   (`--password`, `Authorization: Bearer`, API-key-like tokens, URL userinfo).
 - Secrets are deleted when a variable is marked non-secret, removed, or its service is deleted.
+- Exporting managed definitions never includes a secret value: only the key name and a
+  `hasValue` marker travel, so a bundle copied to another machine cannot leak a credential.
 
 ### IPC validation
 

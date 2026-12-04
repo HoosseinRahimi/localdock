@@ -250,7 +250,7 @@ pub fn process_details(
             port: listener.port,
             family: listener.family,
             scope: listener.scope,
-            protocol: "tcp".into(),
+            protocol: listener.transport.as_str().into(),
         })
         .collect();
     let services = services
@@ -326,6 +326,7 @@ mod tests {
             port: 3000,
             family: crate::models::IpFamily::Ipv4,
             scope: crate::models::BindScope::Loopback,
+            transport: crate::models::Transport::Tcp,
         };
         let universe = ProcessUniverse {
             processes: vec![],

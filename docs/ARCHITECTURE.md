@@ -73,8 +73,15 @@ version state. Provider failures are collected as warnings, not fatal errors.
 - Readiness uses the expected port and optional health URL with a timeout.
 - stdout/stderr are read on background tasks, redacted, assigned monotonically increasing sequence
   numbers, and fanned out as `managed://log` events plus an in-memory ring buffer.
-- Shutdown strategies: window close (`WM_CLOSE`), stdin EOF, console break, `taskkill` without
-  `/F`, or none. Force stop uses a guarded termination path and is never automatic.
+- Shutdown strategies: window close (`WM_CLOSE`, falling back to `CTRL_BREAK` for console tools
+  launched without a window), stdin EOF, console break, `taskkill` without `/F`, or none. Force stop
+  uses a guarded termination path and is never automatic.
+- `RestartPolicy::OnFailure` re-launches an unexpectedly exited service with 1s→30s backoff, up to
+  `max_restart_attempts`; the budget refills after a minute of healthy running. A manual stop or
+  start clears the counter through the intentional-stop flag.
+- `group` labels let related services start and stop together from one button.
+- `export()`/`import()` move definitions between machines as JSON on the clipboard. Secret values are
+  never exported; they are re-entered per machine, and startup dependencies are remapped to the new ids.
 - On explicit application quit, owned managed processes are stopped through the same graceful path
   before exit; a failure is logged rather than escalating to force.
 
@@ -94,6 +101,10 @@ version state. Provider failures are collected as warnings, not fatal errors.
   retained as metadata.
 - **WSL**: detects distributions, runs fixed read-only listener commands (`ss` with `netstat`
   fallback), decodes UTF-16 output, and maps forwarded ports onto Windows loopback.
+
+UDP endpoints are enumerated with `GetExtendedUdpTable` and attributed to their owning process, but
+they are never probed over HTTP: a listener has a transport, and only TCP can carry a request. TCP and
+UDP sockets on the same port are separate services and never a port conflict.
 
 Unavailable providers return `available: false` with a reason and never block the rest of the app.
 
