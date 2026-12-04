@@ -1,0 +1,766 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+/// Stable identifier for the provider that produced a service.
+pub const PROVIDER_WINDOWS: &str = "windows";
+pub const PROVIDER_WSL: &str = "wsl";
+pub const PROVIDER_DOCKER: &str = "docker";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IpFamily {
+    Ipv4,
+    Ipv6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BindScope {
+    Loopback,
+    AnyInterface,
+    Interface,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccessLevel {
+    Full,
+    Limited,
+    Denied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceKind {
+    WebDashboard,
+    HttpApi,
+    DevServer,
+    Database,
+    Infrastructure,
+    UnknownTcp,
+}
+
+impl ServiceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WebDashboard => "web-dashboard",
+            Self::HttpApi => "http-api",
+            Self::DevServer => "dev-server",
+            Self::Database => "database",
+            Self::Infrastructure => "infrastructure",
+            Self::UnknownTcp => "unknown-tcp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Framework {
+    React,
+    Vite,
+    NextJs,
+    Angular,
+    Vue,
+    FastApi,
+    Flask,
+    Django,
+    Express,
+    NestJs,
+    SpringBoot,
+    AspNetCore,
+    JupyterLab,
+    Streamlit,
+    Gradio,
+    Grafana,
+    Prometheus,
+    Ollama,
+    OpenWebUi,
+    PostgreSql,
+    MySql,
+    Redis,
+    MongoDb,
+    Nginx,
+    Caddy,
+    Docker,
+}
+
+impl Framework {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::React => "React",
+            Self::Vite => "Vite",
+            Self::NextJs => "Next.js",
+            Self::Angular => "Angular",
+            Self::Vue => "Vue",
+            Self::FastApi => "FastAPI",
+            Self::Flask => "Flask",
+            Self::Django => "Django",
+            Self::Express => "Express",
+            Self::NestJs => "NestJS",
+            Self::SpringBoot => "Spring Boot",
+            Self::AspNetCore => "ASP.NET Core",
+            Self::JupyterLab => "JupyterLab",
+            Self::Streamlit => "Streamlit",
+            Self::Gradio => "Gradio",
+            Self::Grafana => "Grafana",
+            Self::Prometheus => "Prometheus",
+            Self::Ollama => "Ollama",
+            Self::OpenWebUi => "Open WebUI",
+            Self::PostgreSql => "PostgreSQL",
+            Self::MySql => "MySQL",
+            Self::Redis => "Redis",
+            Self::MongoDb => "MongoDB",
+            Self::Nginx => "nginx",
+            Self::Caddy => "Caddy",
+            Self::Docker => "Docker",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EvidenceKind {
+    ProcessName,
+    CommandLine,
+    ExecutablePath,
+    HttpHeader,
+    HttpContent,
+    EndpointSignature,
+    ProjectMetadata,
+    PortConvention,
+    Provider,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Evidence {
+    pub kind: EvidenceKind,
+    /// Short human-readable label.
+    pub label: String,
+    /// The concrete matched value. Never contains secrets.
+    pub detail: String,
+    pub weight: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListenerEndpoint {
+    pub address: String,
+    pub port: u16,
+    pub family: IpFamily,
+    pub scope: BindScope,
+    pub protocol: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HealthStatus {
+    Healthy,
+    Degraded,
+    Unhealthy,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthInfo {
+    pub status: HealthStatus,
+    pub http_status: Option<u16>,
+    pub latency_ms: Option<u64>,
+    pub checked_at: Option<String>,
+    pub detail: Option<String>,
+    pub url: Option<String>,
+}
+
+impl Default for HealthInfo {
+    fn default() -> Self {
+        Self {
+            status: HealthStatus::Unknown,
+            http_status: None,
+            latency_ms: None,
+            checked_at: None,
+            detail: None,
+            url: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceUsage {
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HttpProtocol {
+    Http,
+    Https,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredService {
+    pub id: String,
+    /// Stable across process restarts for the same port + executable/name.
+    pub fingerprint: String,
+    pub name: String,
+    pub kind: ServiceKind,
+    pub framework: Option<Framework>,
+    pub confidence: f32,
+    pub evidence: Vec<Evidence>,
+    pub provider: String,
+    pub source_details: BTreeMap<String, String>,
+    pub pid: Option<u32>,
+    pub process_name: Option<String>,
+    pub process_path: Option<String>,
+    pub command_line: Option<String>,
+    pub working_dir: Option<String>,
+    pub listeners: Vec<ListenerEndpoint>,
+    pub ports: Vec<u16>,
+    pub primary_port: u16,
+    pub url: Option<String>,
+    pub protocol: Option<HttpProtocol>,
+    pub title: Option<String>,
+    pub http_status: Option<u16>,
+    pub health: HealthInfo,
+    pub resources: Option<ResourceUsage>,
+    pub start_time: Option<i64>,
+    pub access: AccessLevel,
+    pub is_critical: bool,
+    pub managed_service_id: Option<String>,
+    pub favorite: bool,
+    pub custom_label: Option<String>,
+    pub warnings: Vec<String>,
+    pub first_seen: i64,
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictHolder {
+    pub pid: Option<u32>,
+    pub process_name: Option<String>,
+    pub service_id: Option<String>,
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortConflict {
+    pub id: String,
+    pub port: u16,
+    pub protocol: String,
+    pub holders: Vec<ConflictHolder>,
+    pub related_managed_service_ids: Vec<String>,
+    pub severity: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryStats {
+    pub total_services: usize,
+    pub web_dashboards: usize,
+    pub http_apis: usize,
+    pub dev_servers: usize,
+    pub databases: usize,
+    pub infrastructure: usize,
+    pub unknown: usize,
+    pub managed_services: usize,
+    pub managed_running: usize,
+    pub unhealthy_services: usize,
+    pub port_conflicts: usize,
+    pub listener_count: usize,
+    pub services_cpu_percent: f32,
+    pub services_memory_bytes: u64,
+    pub system_cpu_percent: f32,
+    pub system_memory_used_bytes: u64,
+    pub system_memory_total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoverySnapshot {
+    pub generated_at: String,
+    pub services: Vec<DiscoveredService>,
+    pub conflicts: Vec<PortConflict>,
+    pub stats: DiscoveryStats,
+    pub providers: Vec<ProviderStatus>,
+    pub scan_duration_ms: u64,
+    pub probing_enabled: bool,
+    pub errors: Vec<String>,
+}
+
+impl Default for DiscoverySnapshot {
+    fn default() -> Self {
+        Self {
+            generated_at: String::new(),
+            services: Vec::new(),
+            conflicts: Vec::new(),
+            stats: DiscoveryStats::default(),
+            providers: Vec::new(),
+            scan_duration_ms: 0,
+            probing_enabled: true,
+            errors: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCapabilities {
+    pub discovery: bool,
+    pub lifecycle: bool,
+    pub logs: bool,
+    pub managed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderStatus {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub available: bool,
+    pub version: Option<String>,
+    pub detail: Option<String>,
+    pub capabilities: ProviderCapabilities,
+    pub last_checked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProcessAccess {
+    Full,
+    Limited,
+    Denied,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub name: String,
+    pub exe_path: Option<String>,
+    pub command_line: Option<String>,
+    pub working_dir: Option<String>,
+    pub status: String,
+    pub start_time: Option<i64>,
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+    pub listening_ports: Vec<u16>,
+    pub access: ProcessAccess,
+    pub is_critical: bool,
+    pub managed_service_id: Option<String>,
+    pub child_pids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDetails {
+    pub process: ProcessInfo,
+    pub children: Vec<ProcessInfo>,
+    pub listeners: Vec<ListenerEndpoint>,
+    pub services: Vec<DiscoveredService>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShutdownStrategy {
+    WindowClose,
+    StdinEof,
+    ConsoleBreak,
+    Taskkill,
+    None,
+}
+
+impl ShutdownStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WindowClose => "window-close",
+            Self::StdinEof => "stdin-eof",
+            Self::ConsoleBreak => "console-break",
+            Self::Taskkill => "taskkill",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvVarInfo {
+    pub key: String,
+    pub is_secret: bool,
+    pub has_value: bool,
+    /// Non-secret values are returned to the trusted UI. Secret values are never returned.
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedServiceDefinition {
+    pub id: String,
+    pub name: String,
+    pub project_directory: Option<String>,
+    pub executable: String,
+    pub arguments: Vec<String>,
+    pub environment: Vec<EnvVarInfo>,
+    pub working_directory: Option<String>,
+    pub expected_port: Option<u16>,
+    pub health_check_url: Option<String>,
+    pub startup_dependencies: Vec<String>,
+    pub startup_timeout_secs: u64,
+    pub shutdown_strategy: ShutdownStrategy,
+    pub auto_start: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ManagedState {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Failed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedRuntime {
+    pub state: ManagedState,
+    pub pid: Option<u32>,
+    pub started_at: Option<String>,
+    pub last_exit_at: Option<String>,
+    pub exit_code: Option<i32>,
+    pub last_error: Option<String>,
+    pub health: HealthInfo,
+    pub uptime_seconds: Option<u64>,
+}
+
+impl Default for ManagedRuntime {
+    fn default() -> Self {
+        Self {
+            state: ManagedState::Stopped,
+            pid: None,
+            started_at: None,
+            last_exit_at: None,
+            exit_code: None,
+            last_error: None,
+            health: HealthInfo::default(),
+            uptime_seconds: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedService {
+    pub definition: ManagedServiceDefinition,
+    pub runtime: ManagedRuntime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvVarInput {
+    pub key: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub is_secret: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedServiceInput {
+    pub name: String,
+    #[serde(default)]
+    pub project_directory: Option<String>,
+    pub executable: String,
+    #[serde(default)]
+    pub arguments: Vec<String>,
+    #[serde(default)]
+    pub environment: Vec<EnvVarInput>,
+    #[serde(default)]
+    pub working_directory: Option<String>,
+    #[serde(default)]
+    pub expected_port: Option<u16>,
+    #[serde(default)]
+    pub health_check_url: Option<String>,
+    #[serde(default)]
+    pub startup_dependencies: Vec<String>,
+    #[serde(default = "default_startup_timeout")]
+    pub startup_timeout_secs: u64,
+    #[serde(default = "default_shutdown_strategy")]
+    pub shutdown_strategy: ShutdownStrategy,
+    #[serde(default)]
+    pub auto_start: bool,
+}
+
+fn default_startup_timeout() -> u64 {
+    30
+}
+
+fn default_shutdown_strategy() -> ShutdownStrategy {
+    ShutdownStrategy::WindowClose
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Theme {
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OriginPolicy {
+    LocalOnly,
+    Allowlist,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub refresh_interval_seconds: u64,
+    pub theme: Theme,
+    pub start_minimized: bool,
+    pub close_to_tray: bool,
+    pub notifications_enabled: bool,
+    pub probe_http: bool,
+    pub probe_https: bool,
+    pub probe_timeout_ms: u64,
+    pub probe_concurrency: usize,
+    pub trusted_origin_policy: OriginPolicy,
+    pub trusted_origins: Vec<String>,
+    pub show_unknown_tcp: bool,
+    pub compact_cards: bool,
+    pub auto_start_managed: bool,
+    pub confirm_force_stop: bool,
+    pub sidebar_width: u32,
+    pub dashboard_max_tabs: u8,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            refresh_interval_seconds: 6,
+            theme: Theme::Dark,
+            start_minimized: false,
+            close_to_tray: true,
+            notifications_enabled: true,
+            probe_http: true,
+            probe_https: true,
+            probe_timeout_ms: 1100,
+            probe_concurrency: 16,
+            trusted_origin_policy: OriginPolicy::LocalOnly,
+            trusted_origins: Vec::new(),
+            show_unknown_tcp: true,
+            compact_cards: false,
+            auto_start_managed: false,
+            confirm_force_stop: true,
+            sidebar_width: 232,
+            dashboard_max_tabs: 10,
+        }
+    }
+}
+
+impl Settings {
+    pub fn sanitize(mut self) -> Self {
+        self.refresh_interval_seconds = self.refresh_interval_seconds.clamp(2, 120);
+        self.probe_timeout_ms = self.probe_timeout_ms.clamp(250, 10_000);
+        self.probe_concurrency = self.probe_concurrency.clamp(1, 64);
+        self.sidebar_width = self.sidebar_width.clamp(180, 420);
+        self.dashboard_max_tabs = self.dashboard_max_tabs.clamp(1, 24);
+        self.trusted_origins = self
+            .trusted_origins
+            .into_iter()
+            .filter(|o| o.len() <= 300)
+            .take(50)
+            .collect();
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub version: String,
+    pub identifier: String,
+    pub platform: String,
+    pub arch: String,
+    pub data_dir: String,
+    pub log_dir: String,
+    pub database_path: String,
+    pub build_profile: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapState {
+    pub settings: Settings,
+    pub providers: Vec<ProviderStatus>,
+    pub managed_services: Vec<ManagedService>,
+    pub app: AppInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceMetadata {
+    pub fingerprint: String,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub custom_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedPort {
+    pub host_ip: String,
+    pub host_port: u16,
+    pub container_port: u16,
+    pub protocol: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockerContainer {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    pub status: String,
+    pub ports: Vec<PublishedPort>,
+    pub created_at: String,
+    pub compose_project: Option<String>,
+    pub compose_service: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WslDistribution {
+    pub name: String,
+    pub state: String,
+    pub version: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogEntry {
+    pub seq: u64,
+    pub timestamp: String,
+    pub stream: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedLogs {
+    pub service_id: String,
+    pub entries: Vec<LogEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedLogEvent {
+    pub service_id: String,
+    pub service_name: String,
+    pub entry: LogEntry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSession {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionResult {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default)]
+    pub process_exited: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopProcessRequest {
+    pub pid: u32,
+    /// Used to guard against PID reuse between the UI snapshot and the action.
+    pub expected_name: String,
+    #[serde(default)]
+    pub expected_start_time: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForceStopRequest {
+    pub pid: u32,
+    pub expected_name: String,
+    #[serde(default)]
+    pub expected_start_time: Option<i64>,
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerActionRequest {
+    pub container_id: String,
+    pub action: String,
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretInput {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscoveryEventReason {
+    Startup,
+    Timer,
+    Manual,
+    ProcessAction,
+    ManagedAction,
+    SettingsChange,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveryEvent {
+    pub reason: DiscoveryEventReason,
+    pub snapshot: DiscoverySnapshot,
+}
+
+pub const EVENT_DISCOVERY_UPDATED: &str = "discovery://updated";
+pub const EVENT_DISCOVERY_ERROR: &str = "discovery://error";
+pub const EVENT_MANAGED_UPDATED: &str = "managed://updated";
+pub const EVENT_MANAGED_LOG: &str = "managed://log";
+pub const EVENT_PROVIDER_UPDATED: &str = "providers://updated";
+pub const EVENT_REFRESH_REQUESTED: &str = "app://refresh-requested";
+pub const EVENT_NOTIFICATION: &str = "app://notification";
+pub const EVENT_SETTINGS_UPDATED: &str = "settings://updated";

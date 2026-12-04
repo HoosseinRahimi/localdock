@@ -1,0 +1,135 @@
+# Development guide
+
+## Toolchain
+
+Verified with:
+
+| Tool | Version used |
+| --- | --- |
+| Windows | Windows 11 x64 (build 26100) |
+| Node.js | 24.16.0 |
+| pnpm | 11.21.0 |
+| Rust | 1.100.1 (stable, MSVC) |
+| Visual Studio Build Tools | 2022, Desktop development with C++ |
+| Windows SDK | 10.0.26100.0 |
+| WebView2 Runtime | 158.0.4370.45 |
+| Tauri CLI | 2.13.0 |
+
+Node 20+, pnpm 10+, and a current stable Rust MSVC toolchain should work. The WebView2 runtime is
+required at runtime; Windows 11 includes it.
+
+## Setup
+
+```powershell
+pnpm install
+pnpm tauri dev
+```
+
+`pnpm dev` alone serves the React shell in a browser for layout work. There is no native backend in
+that mode; the UI shows an explicit offline banner rather than fake data.
+
+## Common commands
+
+| Command | Purpose |
+| --- | --- |
+| `pnpm dev` | Vite dev server on port 1420 |
+| `pnpm tauri dev` | Full desktop app with HMR |
+| `pnpm typecheck` | Strict TypeScript build check |
+| `pnpm test` | Vitest + Testing Library |
+| `pnpm build` | Production frontend bundle in `dist/` |
+| `pnpm tauri build` | Release binary + MSI + NSIS |
+| `cargo test --lib` | Rust unit tests |
+| `cargo check --all-targets` | Full Rust type check |
+| `cargo fmt --check` | Formatting check |
+
+## Disk-space strategy
+
+Tauri release builds are large. On a machine with limited space on `C:`, redirect Cargo output to
+another drive *before* building:
+
+```powershell
+$env:CARGO_TARGET_DIR = 'D:\localdock-target'
+pnpm tauri build
+```
+
+Installer artifacts then appear under
+`D:\localdock-target\release\bundle\{msi,nsis}\`. The frontend `dist/` still lives in the repository.
+
+## Project conventions
+
+- Backend commands are `snake_case`; TypeScript wrappers in `src/lib/ipc.ts` use camelCase. Serde
+  serializes models as camelCase.
+- Errors cross IPC as `{ code, message, details, recoverable }`; never throw raw strings from a
+  command.
+- All Rust commands return `ApiResult<T>`.
+- Frontend server state belongs in TanStack Query; UI state belongs in Zustand. Do not duplicate
+  discovery data in Zustand.
+- New UI controls must remain keyboard reachable and use the shared primitives in
+  `src/components/ui`.
+- No production mock services. Test fixtures live only under `src/test/`, `tests/fixtures/`, or
+  `#[cfg(test)]`.
+
+## Adding a discovery signal
+
+1. Add evidence in `discovery/classify.rs` with a stable label and conservative weight.
+2. Add a unit test proving both detection and non-detection.
+3. If the signal requires I/O, keep it inside the existing bounded probe options rather than
+   issuing unbounded requests.
+4. Confirm the evidence appears in the service detail dialog (it renders automatically).
+
+## Adding a managed-service capability
+
+1. Extend `ManagedServiceInput`/validation in `services/mod.rs`.
+2. Persist any new field in `storage/mod.rs` with a migration.
+3. Update the TypeScript types and editor dialog.
+4. Ensure secrets are never echoed back through `EnvVarInfo`.
+
+## Testing philosophy
+
+- Rust unit tests cover parsing, classification, grouping, URL policy, redaction, process guards,
+  storage round-trips, and the listener enumeration path.
+- Frontend tests cover formatting/filtering, dashboard tab limits and reconciliation-free store
+  transitions, and destructive confirmation gating.
+- Anything requiring a live UI is verified manually; see `docs/VERIFICATION.md` for the exact
+  environment and results.
+
+## Logs and state
+
+- SQLite: `%APPDATA%\dev.localdock.app\localdock.sqlite3`
+- Logs: `%LOCALAPPDATA%\dev.localdock.app\logs\localdock.log.YYYY-MM-DD`
+- Settings reset: close LocalDock and delete the SQLite file (managed definitions are lost; secrets
+  remain in Credential Manager until removed through the UI).
+- To inspect the Rust logs in dev, set `RUST_LOG=localdock=debug`.
+
+## Debugging child dashboards
+
+Child WebView2 surfaces paint above HTML by design. If a native surface is visible over a modal:
+
+1. Confirm the modal is represented in `useUiStore` (`paletteOpen` or `serviceDetailId`).
+2. Check that `DashboardHost`'s visibility effect ran for the active tab.
+3. Use `list_dashboard_sessions` from the developer console to see orphaned labels.
+4. Reloading the frontend triggers orphan reconciliation on mount.
+
+## Manual discovery fixtures
+
+Optional local fixtures used by the verification run live under `tests/fixtures/`:
+
+```powershell
+# FastAPI HTML/API endpoint for classification
+python -m uvicorn tests.fixtures.fastapi_app:app --host 127.0.0.1 --port 8123
+
+# Managed-service executable (register node.exe with this script as its argument)
+node tests/fixtures/managed_server.cjs
+```
+
+Start the packaged or development app, wait one scan, and confirm both endpoints appear with the
+expected PIDs and frameworks. The managed fixture prints one stdout line and exposes
+`/api/health`, which makes log capture and health checks observable.
+
+## Packaging notes
+
+- MSI is produced by WiX; NSIS is produced by the NSIS bundler. Tauri CLI downloads tooling on
+  first use.
+- Installers are not code-signed in this repository.
+- The application identifier is `dev.localdock.app`. Changing it changes the data directory and
+  breaks upgrades.

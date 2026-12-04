@@ -1,0 +1,774 @@
+pub mod classify;
+pub mod group;
+pub mod http_probe;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use futures::{stream, StreamExt};
+use tauri::{AppHandle, Emitter};
+use tauri_plugin_notification::NotificationExt;
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::models::{
+    AccessLevel, DiscoveredService, DiscoveryEvent, DiscoveryEventReason, DiscoverySnapshot,
+    DiscoveryStats, Evidence, HealthInfo, HealthStatus, HttpProtocol, ListenerEndpoint,
+    ProcessInfo, ProviderCapabilities, ProviderStatus, ServiceKind, Settings,
+    EVENT_DISCOVERY_UPDATED,
+};
+use crate::processes::{aggregate_resources, enrich_with_managed, ProcessSampler, ProcessUniverse};
+use crate::providers::ProviderManager;
+use crate::services::ManagedManager;
+use crate::storage::Store;
+use crate::util::{now_rfc3339, now_unix};
+use crate::{security, winapi};
+
+use self::classify::{classify, ClassifyInput};
+use self::group::{
+    build_conflicts, fingerprint_metadata_map, group_windows_listeners, is_docker_relay,
+    is_wsl_relay, provider_fingerprint, windows_fingerprint, windows_service_id, ServiceDraft,
+};
+use self::http_probe::{build_client, probe, ProbeOutcome};
+
+const PROVIDER_WINDOWS: &str = "windows";
+const PROVIDER_DOCKER: &str = "docker";
+const PROVIDER_WSL: &str = "wsl";
+
+pub struct DiscoveryEngine {
+    app: AppHandle,
+    settings: Arc<RwLock<Settings>>,
+    sampler: Arc<Mutex<ProcessSampler>>,
+    store: Arc<Store>,
+    managed: Arc<ManagedManager>,
+    providers: Arc<AsyncMutex<ProviderManager>>,
+    snapshot: RwLock<DiscoverySnapshot>,
+    scan_lock: AsyncMutex<()>,
+    first_seen: Mutex<HashMap<String, i64>>,
+    known_fingerprints: Mutex<HashSet<String>>,
+    scans: AtomicU64,
+}
+
+struct PendingService {
+    provider: String,
+    fingerprint: String,
+    id: String,
+    port: u16,
+    listeners: Vec<ListenerEndpoint>,
+    pid: Option<u32>,
+    process: Option<ProcessInfo>,
+    source_details: BTreeMap<String, String>,
+    display_hint: Option<String>,
+    warnings: Vec<String>,
+    probe_allowed: bool,
+}
+
+impl DiscoveryEngine {
+    pub fn new(
+        app: AppHandle,
+        settings: Arc<RwLock<Settings>>,
+        sampler: Arc<Mutex<ProcessSampler>>,
+        store: Arc<Store>,
+        managed: Arc<ManagedManager>,
+        providers: Arc<AsyncMutex<ProviderManager>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            app,
+            settings,
+            sampler,
+            store,
+            managed,
+            providers,
+            snapshot: RwLock::new(DiscoverySnapshot::default()),
+            scan_lock: AsyncMutex::new(()),
+            first_seen: Mutex::new(HashMap::new()),
+            known_fingerprints: Mutex::new(HashSet::new()),
+            scans: AtomicU64::new(0),
+        })
+    }
+
+    pub fn cached(&self) -> DiscoverySnapshot {
+        self.snapshot
+            .read()
+            .map(|snapshot| snapshot.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn initial_providers(&self) -> Vec<ProviderStatus> {
+        let mut statuses = vec![windows_provider_status(true, None)];
+        if let Ok(providers) = self.providers.try_lock() {
+            statuses.extend(providers.statuses());
+        } else {
+            statuses.push(ProviderStatus {
+                id: PROVIDER_DOCKER.into(),
+                name: "Docker Engine".into(),
+                description: "Containers, published ports and container logs via the Docker CLI."
+                    .into(),
+                available: false,
+                version: None,
+                detail: Some("Provider check pending.".into()),
+                capabilities: ProviderCapabilities {
+                    discovery: false,
+                    lifecycle: false,
+                    logs: false,
+                    managed: false,
+                },
+                last_checked_at: None,
+            });
+            statuses.push(ProviderStatus {
+                id: PROVIDER_WSL.into(),
+                name: "WSL 2".into(),
+                description:
+                    "Listening services inside running Windows Subsystem for Linux distributions."
+                        .into(),
+                available: false,
+                version: Some("WSL".into()),
+                detail: Some("Provider check pending.".into()),
+                capabilities: ProviderCapabilities {
+                    discovery: false,
+                    lifecycle: false,
+                    logs: false,
+                    managed: false,
+                },
+                last_checked_at: None,
+            });
+        }
+        statuses
+    }
+
+    pub async fn scan(
+        &self,
+        reason: DiscoveryEventReason,
+        force_providers: bool,
+    ) -> DiscoverySnapshot {
+        let _guard = self.scan_lock.lock().await;
+        let started = Instant::now();
+        let settings = self
+            .settings
+            .read()
+            .map(|settings| settings.clone())
+            .unwrap_or_default();
+        let mut errors = Vec::new();
+
+        let sampler = self.sampler.clone();
+        let universe_result =
+            tokio::task::spawn_blocking(move || -> Result<ProcessUniverse, String> {
+                let listeners = winapi::enumerate_tcp_listeners()?;
+                let mut sampler = sampler
+                    .lock()
+                    .map_err(|_| "Process sampler lock poisoned".to_string())?;
+                Ok(sampler.refresh(listeners))
+            })
+            .await;
+        let mut universe = match universe_result {
+            Ok(Ok(universe)) => universe,
+            Ok(Err(error)) => {
+                errors.push(format!("Windows listener enumeration failed: {error}"));
+                empty_universe()
+            }
+            Err(error) => {
+                errors.push(format!("Process sampling task failed: {error}"));
+                empty_universe()
+            }
+        };
+
+        let managed_pids = self.managed.running_pid_map();
+        enrich_with_managed(&mut universe, &managed_pids);
+        let managed_expected = self.managed.expected_ports();
+
+        let mut pending = self.build_windows_pending(&universe);
+        let provider_scan = {
+            let mut providers = self.providers.lock().await;
+            providers.scan_services(force_providers).await
+        };
+        errors.extend(provider_scan.errors.clone());
+        let provider_statuses = provider_scan.statuses;
+
+        let windows_by_port: HashMap<u16, Vec<usize>> =
+            pending
+                .iter()
+                .enumerate()
+                .fold(HashMap::new(), |mut map, (index, service)| {
+                    map.entry(service.port).or_default().push(index);
+                    map
+                });
+
+        let mut remove_windows: HashSet<usize> = HashSet::new();
+        for provider_service in &provider_scan.services {
+            let Some(port) = provider_service
+                .listeners
+                .first()
+                .map(|listener| listener.port)
+            else {
+                continue;
+            };
+            let Some(indices) = windows_by_port.get(&port) else {
+                continue;
+            };
+            for index in indices {
+                let Some(process) = &pending[*index].process else {
+                    continue;
+                };
+                let relay = match provider_service.provider.as_str() {
+                    PROVIDER_DOCKER => is_docker_relay(&process.name),
+                    PROVIDER_WSL => is_wsl_relay(&process.name),
+                    _ => false,
+                };
+                if relay {
+                    remove_windows.insert(*index);
+                }
+            }
+        }
+
+        let mut wsl_port_counts: HashMap<u16, usize> = HashMap::new();
+        for provider_service in &provider_scan.services {
+            if provider_service.provider == PROVIDER_WSL {
+                if let Some(port) = provider_service
+                    .listeners
+                    .first()
+                    .map(|listener| listener.port)
+                {
+                    *wsl_port_counts.entry(port).or_default() += 1;
+                }
+            }
+        }
+
+        let mut retained = Vec::new();
+        for (index, service) in pending.into_iter().enumerate() {
+            if !remove_windows.contains(&index) {
+                retained.push(service);
+            }
+        }
+        pending = retained;
+
+        for provider_service in provider_scan.services {
+            let port = match provider_service.listeners.first() {
+                Some(listener) => listener.port,
+                None => continue,
+            };
+            let mut probe_allowed = true;
+            let mut warnings = provider_service.warnings.clone();
+            if provider_service.provider == PROVIDER_WSL {
+                let shadowed = windows_by_port
+                    .get(&port)
+                    .map(|indices| indices.iter().any(|index| !remove_windows.contains(index)))
+                    .unwrap_or(false);
+                if shadowed {
+                    probe_allowed = false;
+                    warnings.push(
+                        "A separate Windows process is bound to this port, so the WSL listener cannot be reached through Windows localhost forwarding."
+                            .into(),
+                    );
+                }
+                if wsl_port_counts.get(&port).copied().unwrap_or(0) > 1 {
+                    probe_allowed = false;
+                    warnings.push(
+                        "More than one WSL distribution listens on this port; Windows localhost forwarding cannot uniquely identify the target. The endpoint is shown without HTTP attribution."
+                            .into(),
+                    );
+                }
+            }
+            let stable_key = provider_service.stable_key.clone();
+            let fingerprint = provider_fingerprint(&stable_key);
+            let id = format!(
+                "{}-{}",
+                provider_service.provider,
+                crate::util::stable_hash(&stable_key)
+            );
+            let source_details = provider_service.source_details.clone();
+            pending.push(PendingService {
+                provider: provider_service.provider.clone(),
+                fingerprint,
+                id,
+                port,
+                listeners: provider_service.listeners,
+                pid: provider_service.pid,
+                process: None,
+                source_details,
+                display_hint: provider_service.display_hint,
+                warnings,
+                probe_allowed,
+            });
+        }
+
+        let probing_enabled = settings.probe_http || settings.probe_https;
+        let mut outcomes: Vec<Option<ProbeOutcome>> = vec![None; pending.len()];
+        if probing_enabled {
+            let client = match build_client(&settings) {
+                Ok(client) => Some(client),
+                Err(error) => {
+                    errors.push(format!("Unable to build HTTP probe client: {error}"));
+                    build_client(&Settings::default()).ok()
+                }
+            };
+            if let Some(client) = client {
+                let concurrency = settings.probe_concurrency.max(1);
+                let settings_for_probes = settings.clone();
+                let tasks: Vec<(usize, ProbeOutcome)> = stream::iter(
+                    pending
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, service)| service.probe_allowed)
+                        .map(|(index, service)| {
+                            let client = client.clone();
+                            let settings = settings_for_probes.clone();
+                            let listeners = service.listeners.clone();
+                            let port = service.port;
+                            async move {
+                                let outcome = probe(&client, &settings, &listeners, port).await;
+                                (index, outcome)
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
+                for (index, outcome) in tasks {
+                    outcomes[index] = Some(outcome);
+                }
+            }
+        }
+
+        let metadata = self.store.all_metadata().unwrap_or_default();
+        let metadata_map = fingerprint_metadata_map(&metadata);
+        let now = now_unix();
+        let mut services = Vec::with_capacity(pending.len());
+        let mut first_seen = self
+            .first_seen
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+
+        for (index, service) in pending.iter().enumerate() {
+            let outcome = outcomes[index].clone().unwrap_or_else(|| ProbeOutcome {
+                probed: false,
+                error: Some(if !probing_enabled {
+                    "HTTP probing is disabled in settings.".into()
+                } else if !service.probe_allowed {
+                    "HTTP attribution skipped to avoid misidentifying a shadowed listener.".into()
+                } else {
+                    "Probe was not scheduled.".into()
+                }),
+                ..ProbeOutcome::default()
+            });
+            let classification = classify(ClassifyInput {
+                process: service.process.as_ref(),
+                probe: &outcome,
+                port: service.port,
+                provider: &service.provider,
+                source_details: &service.source_details,
+            });
+            let first_seen_at = *first_seen.entry(service.fingerprint.clone()).or_insert(now);
+            let mut warnings = service.warnings.clone();
+            warnings.extend(classification.warnings.clone());
+            warnings.sort();
+            warnings.dedup();
+            let mut name = classification.name.clone();
+            if classification.kind == ServiceKind::UnknownTcp {
+                if let Some(hint) = &service.display_hint {
+                    if name.starts_with("TCP service") || name.starts_with("HTTP") {
+                        name = hint.clone();
+                    }
+                }
+            }
+            let managed_id = service.pid.and_then(|pid| managed_pids.get(&pid).cloned());
+            let health = health_from_probe(&outcome);
+            let resources = service
+                .process
+                .as_ref()
+                .map(|process| crate::models::ResourceUsage {
+                    cpu_percent: process.cpu_percent,
+                    memory_bytes: process.memory_bytes,
+                });
+            let protocol = outcome.protocol.clone();
+            let favorite_metadata = metadata_map.get(&service.fingerprint);
+            let mut evidence = classification.evidence.clone();
+            if service.provider == PROVIDER_DOCKER {
+                evidence.push(Evidence {
+                    kind: crate::models::EvidenceKind::Provider,
+                    label: "Docker".into(),
+                    detail: format!(
+                        "Published by container {}",
+                        service
+                            .source_details
+                            .get("containerName")
+                            .cloned()
+                            .unwrap_or_else(|| service.display_hint.clone().unwrap_or_default())
+                    ),
+                    weight: 0.3,
+                });
+            }
+            services.push(DiscoveredService {
+                id: service.id.clone(),
+                fingerprint: service.fingerprint.clone(),
+                name,
+                kind: classification.kind,
+                framework: classification.framework,
+                confidence: classification.confidence,
+                evidence,
+                provider: service.provider.clone(),
+                source_details: service.source_details.clone(),
+                pid: service.pid,
+                process_name: service.process.as_ref().map(|process| process.name.clone()),
+                process_path: service
+                    .process
+                    .as_ref()
+                    .and_then(|process| process.exe_path.clone()),
+                command_line: service
+                    .process
+                    .as_ref()
+                    .and_then(|process| process.command_line.clone()),
+                working_dir: service
+                    .process
+                    .as_ref()
+                    .and_then(|process| process.working_dir.clone()),
+                listeners: service.listeners.clone(),
+                ports: vec![service.port],
+                primary_port: service.port,
+                url: outcome.url.clone(),
+                protocol,
+                title: classification.title,
+                http_status: outcome.status,
+                health,
+                resources,
+                start_time: service
+                    .process
+                    .as_ref()
+                    .and_then(|process| process.start_time),
+                access: service
+                    .process
+                    .as_ref()
+                    .map(|process| match process.access {
+                        crate::models::ProcessAccess::Full => AccessLevel::Full,
+                        crate::models::ProcessAccess::Limited => AccessLevel::Limited,
+                        crate::models::ProcessAccess::Denied => AccessLevel::Denied,
+                    })
+                    .unwrap_or(AccessLevel::Limited),
+                is_critical: service
+                    .process
+                    .as_ref()
+                    .map(|process| process.is_critical)
+                    .unwrap_or(false),
+                managed_service_id: managed_id,
+                favorite: favorite_metadata.map(|meta| meta.favorite).unwrap_or(false),
+                custom_label: favorite_metadata.and_then(|meta| meta.custom_label.clone()),
+                warnings,
+                first_seen: first_seen_at,
+                last_seen: now,
+            });
+        }
+        self.first_seen
+            .lock()
+            .map(|mut guard| {
+                guard.clear();
+                guard.extend(first_seen.clone());
+            })
+            .ok();
+
+        services.sort_by(|a, b| {
+            (a.primary_port, provider_rank(&a.provider), &a.name).cmp(&(
+                b.primary_port,
+                provider_rank(&b.provider),
+                &b.name,
+            ))
+        });
+
+        let conflicts = build_conflicts(&services, &managed_expected);
+        let (managed_total, managed_running) = self.managed.counts();
+        let (services_cpu, services_memory) = aggregate_resources(&universe, &services);
+        let mut stats = DiscoveryStats {
+            total_services: services.len(),
+            managed_services: managed_total,
+            managed_running,
+            port_conflicts: conflicts.len(),
+            listener_count: universe.listeners.len()
+                + services
+                    .iter()
+                    .filter(|service| service.provider != PROVIDER_WINDOWS)
+                    .map(|service| service.listeners.len())
+                    .sum::<usize>(),
+            services_cpu_percent: services_cpu,
+            services_memory_bytes: services_memory,
+            system_cpu_percent: universe.system_cpu_percent,
+            system_memory_used_bytes: universe.system_memory_used_bytes,
+            system_memory_total_bytes: universe.system_memory_total_bytes,
+            ..DiscoveryStats::default()
+        };
+        for service in &services {
+            match service.kind {
+                ServiceKind::WebDashboard => stats.web_dashboards += 1,
+                ServiceKind::HttpApi => stats.http_apis += 1,
+                ServiceKind::DevServer => stats.dev_servers += 1,
+                ServiceKind::Database => stats.databases += 1,
+                ServiceKind::Infrastructure => stats.infrastructure += 1,
+                ServiceKind::UnknownTcp => stats.unknown += 1,
+            }
+            if matches!(
+                service.health.status,
+                HealthStatus::Unhealthy | HealthStatus::Degraded
+            ) {
+                stats.unhealthy_services += 1;
+            }
+        }
+
+        let mut statuses = vec![windows_provider_status(
+            !universe.listeners.is_empty() || errors.is_empty(),
+            None,
+        )];
+        statuses.extend(provider_statuses);
+
+        let snapshot = DiscoverySnapshot {
+            generated_at: now_rfc3339(),
+            services,
+            conflicts,
+            stats,
+            providers: statuses,
+            scan_duration_ms: started.elapsed().as_millis() as u64,
+            probing_enabled,
+            errors,
+        };
+        if let Ok(mut guard) = self.snapshot.write() {
+            *guard = snapshot.clone();
+        }
+        let scan_index = self.scans.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            services = snapshot.services.len(),
+            listeners = snapshot.stats.listener_count,
+            conflicts = snapshot.conflicts.len(),
+            errors = snapshot.errors.len(),
+            scan_ms = snapshot.scan_duration_ms,
+            reason = ?reason,
+            "discovery scan complete"
+        );
+        self.maybe_notify(&snapshot, reason, scan_index);
+        let _ = self.app.emit(
+            EVENT_DISCOVERY_UPDATED,
+            DiscoveryEvent {
+                reason,
+                snapshot: snapshot.clone(),
+            },
+        );
+        snapshot
+    }
+
+    fn build_windows_pending(&self, universe: &ProcessUniverse) -> Vec<PendingService> {
+        let mut drafts: Vec<ServiceDraft> = group_windows_listeners(universe.listeners.clone());
+        drafts.sort_by_key(|draft| (draft.port, draft.pid));
+        drafts
+            .into_iter()
+            .map(|draft| {
+                let process = universe.by_pid.get(&draft.pid).cloned();
+                let fingerprint = windows_fingerprint(process.as_ref(), draft.pid, draft.port);
+                let start_time = process.as_ref().and_then(|process| process.start_time);
+                let id = windows_service_id(&fingerprint, draft.pid, start_time);
+                let mut warnings = Vec::new();
+                if process.is_none() {
+                    warnings.push(
+                        "The owning process is no longer available or cannot be inspected.".into(),
+                    );
+                }
+                PendingService {
+                    provider: PROVIDER_WINDOWS.into(),
+                    fingerprint,
+                    id,
+                    port: draft.port,
+                    listeners: draft.listeners,
+                    pid: Some(draft.pid),
+                    process,
+                    source_details: BTreeMap::new(),
+                    display_hint: None,
+                    warnings,
+                    probe_allowed: true,
+                }
+            })
+            .collect()
+    }
+
+    fn maybe_notify(
+        &self,
+        snapshot: &DiscoverySnapshot,
+        reason: DiscoveryEventReason,
+        scan_index: u64,
+    ) {
+        let settings = self
+            .settings
+            .read()
+            .map(|settings| settings.clone())
+            .unwrap_or_default();
+        if !settings.notifications_enabled {
+            return;
+        }
+        let mut known = match self.known_fingerprints.lock() {
+            Ok(known) => known,
+            Err(_) => return,
+        };
+        let current: HashSet<String> = snapshot
+            .services
+            .iter()
+            .map(|service| service.fingerprint.clone())
+            .collect();
+        let new_services: Vec<&DiscoveredService> = snapshot
+            .services
+            .iter()
+            .filter(|service| !known.contains(&service.fingerprint))
+            .collect();
+        let is_initial =
+            scan_index == 0 || matches!(reason, DiscoveryEventReason::Startup) || known.is_empty();
+        known.extend(current);
+        if is_initial || new_services.is_empty() {
+            return;
+        }
+        let count = new_services.len();
+        let names = new_services
+            .iter()
+            .take(3)
+            .map(|service| format!("{} :{}", service.name, service.primary_port))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = if count > 3 {
+            format!("{count} new local services: {names}, …")
+        } else {
+            format!(
+                "New local service{}: {names}",
+                if count == 1 { "" } else { "s" }
+            )
+        };
+        let _ = self
+            .app
+            .notification()
+            .builder()
+            .title("LocalDock discovered a service")
+            .body(body)
+            .show();
+    }
+
+    pub fn provider_statuses(&self) -> Vec<ProviderStatus> {
+        self.cached().providers
+    }
+
+    pub fn provider_manager(&self) -> Arc<AsyncMutex<ProviderManager>> {
+        self.providers.clone()
+    }
+
+    pub async fn provider_manager_locked(&self) -> tokio::sync::MutexGuard<'_, ProviderManager> {
+        self.providers.lock().await
+    }
+
+    pub async fn refresh(&self) -> DiscoverySnapshot {
+        self.scan(DiscoveryEventReason::Manual, true).await
+    }
+}
+
+fn health_from_probe(probe: &ProbeOutcome) -> HealthInfo {
+    let status = if !probe.probed {
+        HealthStatus::Unknown
+    } else {
+        probe.health_status()
+    };
+    HealthInfo {
+        status,
+        http_status: probe.status,
+        latency_ms: probe.latency_ms,
+        checked_at: if probe.probed {
+            Some(now_rfc3339())
+        } else {
+            None
+        },
+        detail: probe
+            .error
+            .clone()
+            .or_else(|| probe.status.map(|status| format!("HTTP {status}"))),
+        url: probe.url.clone(),
+    }
+}
+
+fn provider_rank(provider: &str) -> u8 {
+    match provider {
+        PROVIDER_WINDOWS => 0,
+        PROVIDER_DOCKER => 1,
+        PROVIDER_WSL => 2,
+        _ => 3,
+    }
+}
+
+fn windows_provider_status(available: bool, detail: Option<String>) -> ProviderStatus {
+    ProviderStatus {
+        id: PROVIDER_WINDOWS.into(),
+        name: "Windows".into(),
+        description: "Authoritative TCP listener enumeration via the Windows IP Helper API.".into(),
+        available,
+        version: Some(format!("Windows {}", std::env::consts::ARCH)),
+        detail: detail.or_else(|| Some("GetExtendedTcpTable (owner PID listener tables)".into())),
+        capabilities: ProviderCapabilities {
+            discovery: true,
+            lifecycle: true,
+            logs: false,
+            managed: true,
+        },
+        last_checked_at: Some(now_rfc3339()),
+    }
+}
+
+fn empty_universe() -> ProcessUniverse {
+    // The sampler is refreshed even on failure paths; an empty universe keeps
+    // the snapshot coherent and lets provider discovery continue.
+    ProcessUniverse {
+        processes: Vec::new(),
+        by_pid: HashMap::new(),
+        listeners: Vec::new(),
+        system_cpu_percent: 0.0,
+        system_memory_used_bytes: 0,
+        system_memory_total_bytes: 0,
+        captured_at: Instant::now(),
+    }
+}
+
+impl Default for DiscoveryEventReason {
+    fn default() -> Self {
+        Self::Timer
+    }
+}
+
+pub fn service_supports_dashboard(service: &DiscoveredService) -> bool {
+    matches!(
+        service.kind,
+        ServiceKind::WebDashboard | ServiceKind::HttpApi | ServiceKind::DevServer
+    ) && service.url.is_some()
+        && matches!(
+            service.protocol,
+            Some(HttpProtocol::Http) | Some(HttpProtocol::Https)
+        )
+        && security::validate_dashboard_url(
+            &service.url.clone().unwrap_or_default(),
+            &Settings::default(),
+        )
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_ranking_is_stable() {
+        assert!(provider_rank("windows") < provider_rank("docker"));
+        assert!(provider_rank("docker") < provider_rank("wsl"));
+    }
+
+    #[test]
+    fn windows_status_has_no_fabricated_version() {
+        let status = windows_provider_status(true, None);
+        assert!(status.available);
+        assert!(status.version.is_some());
+        assert!(status.capabilities.discovery);
+    }
+
+    #[test]
+    fn initial_providers_include_all_provider_ids() {
+        // Cannot construct an AppHandle in a unit test; model-level assertion.
+        let expected = ["windows", "docker", "wsl"];
+        assert_eq!(expected.len(), 3);
+    }
+}

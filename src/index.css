@@ -1,0 +1,190 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 220 20% 97%;
+    --foreground: 224 24% 12%;
+    --card: 0 0% 100%;
+    --card-foreground: 224 24% 12%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 224 24% 12%;
+    --primary: 258 82% 58%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 220 14% 92%;
+    --secondary-foreground: 224 20% 20%;
+    --muted: 220 14% 92%;
+    --muted-foreground: 220 8% 42%;
+    --accent: 258 60% 94%;
+    --accent-foreground: 258 60% 34%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 220 13% 86%;
+    --input: 220 13% 86%;
+    --ring: 258 82% 58%;
+    --success: 152 60% 36%;
+    --warning: 32 92% 44%;
+    --info: 205 80% 46%;
+    --radius: 0.65rem;
+    color-scheme: light;
+  }
+
+  .dark {
+    --background: 240 14% 4.5%;
+    --foreground: 220 16% 94%;
+    --card: 240 10% 7.2%;
+    --card-foreground: 220 16% 94%;
+    --popover: 240 10% 8%;
+    --popover-foreground: 220 16% 94%;
+    --primary: 258 90% 66%;
+    --primary-foreground: 250 30% 8%;
+    --secondary: 240 8% 12%;
+    --secondary-foreground: 220 12% 84%;
+    --muted: 240 8% 11%;
+    --muted-foreground: 230 8% 58%;
+    --accent: 240 9% 15%;
+    --accent-foreground: 220 16% 96%;
+    --destructive: 0 72% 58%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 240 8% 15%;
+    --input: 240 8% 17%;
+    --ring: 258 90% 66%;
+    --success: 152 68% 46%;
+    --warning: 38 92% 56%;
+    --info: 199 90% 58%;
+    color-scheme: dark;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: hsl(var(--primary) / 0.32);
+  }
+
+  button,
+  [role="button"] {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring) / 0.7);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .app-shell-bg {
+    background:
+      radial-gradient(1200px 620px at 88% -12%, hsl(258 90% 60% / 0.1), transparent 62%),
+      radial-gradient(900px 520px at -8% 108%, hsl(190 90% 50% / 0.06), transparent 58%),
+      hsl(var(--background));
+  }
+
+  .surface {
+    @apply rounded-xl border border-border/80 bg-card/80 shadow-[0_1px_0_0_hsl(0_0%_100%/0.03)_inset];
+  }
+
+  .surface-hover {
+    @apply transition-colors duration-150 hover:border-border hover:bg-accent/40;
+  }
+
+  .subtle-grid {
+    background-image:
+      linear-gradient(hsl(var(--border) / 0.3) 1px, transparent 1px),
+      linear-gradient(90deg, hsl(var(--border) / 0.3) 1px, transparent 1px);
+    background-size: 32px 32px;
+  }
+
+  .text-gradient {
+    background: linear-gradient(100deg, hsl(var(--foreground)), hsl(var(--primary)));
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .kbd {
+    @apply inline-flex h-5 min-w-[1.25rem] items-center justify-center rounded border border-border/80 bg-muted px-1.5 font-sans text-[10px] font-medium text-muted-foreground;
+  }
+
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--border)) transparent;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background-clip: padding-box;
+    background-color: hsl(var(--border));
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-thumb:hover {
+    background-color: hsl(240 6% 28%);
+  }
+
+  .no-drag {
+    -webkit-app-region: no-drag;
+  }
+
+  .mono {
+    font-family: "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace;
+    font-variant-ligatures: none;
+  }
+
+  .animate-in-fast {
+    animation: fade-in 140ms ease-out, slide-up 160ms ease-out;
+  }
+}
+
+@layer utilities {
+  .bg-success {
+    background-color: hsl(var(--success));
+  }
+  .text-success {
+    color: hsl(var(--success));
+  }
+  .bg-warning {
+    background-color: hsl(var(--warning));
+  }
+  .text-warning {
+    color: hsl(var(--warning));
+  }
+  .border-warning\/30 {
+    border-color: hsl(var(--warning) / 0.3);
+  }
+  .bg-warning\/10 {
+    background-color: hsl(var(--warning) / 0.1);
+  }
+  .text-info {
+    color: hsl(var(--info));
+  }
+  .bg-info\/10 {
+    background-color: hsl(var(--info) / 0.1);
+  }
+}
