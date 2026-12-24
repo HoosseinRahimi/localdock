@@ -26,7 +26,7 @@ cloud sync, no shell execution, no elevation requests.
   health URL, startup dependencies, group, and restart policy) and start/stop/restart them with
   captured logs. Unexpected exits restart with exponential backoff up to a per-service budget.
 - **Groups and transfer** — label registrations with a group to start/stop them together, and move
-  definitions between machines as JSON on the clipboard (secret values never leave the machine).
+  definitions between machines as JSON in a dialog (secret values never leave the machine).
 - **Health history** — every service keeps a small in-memory ring buffer of probe latency and CPU,
   drawn as a sparkline in the service card and detail dialog.
 - **Secrets in Windows Credential Manager** via `keyring`; values are never returned to the UI or

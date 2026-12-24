@@ -32,16 +32,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ManagedEditorDialog } from "@/components/managed/managed-editor-dialog";
+import { TransferDialog } from "@/components/managed/transfer-dialog";
 import { useManagedServices } from "@/hooks/use-data";
 import { api, errorMessage } from "@/lib/ipc";
 import { queryKeys } from "@/lib/query-client";
-import {
-  copiesText,
-  readClipboardText,
-  formatRelativeTime,
-  formatUptime,
-  healthMeta,
-} from "@/lib/format";
+import { formatRelativeTime, formatUptime, healthMeta } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui-store";
 import { toast } from "@/stores/toast-store";
@@ -73,6 +68,7 @@ export function ManagedPage() {
   const [editing, setEditing] = useState<ManagedService | null>(null);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [groupPending, setGroupPending] = useState<string | null>(null);
+  const [transferMode, setTransferMode] = useState<"export" | "import" | null>(null);
   const [forceCandidate, setForceCandidate] = useState<ManagedService | null>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<ManagedService | null>(null);
 
@@ -222,35 +218,10 @@ export function ManagedPage() {
     onSettled: () => setGroupPending(null),
   });
 
-  const transfer = useMutation({
-    mutationFn: async (kind: "export" | "import") => {
-      if (kind === "export") {
-        const json = await api.exportManaged();
-        await copiesText(json);
-        return {
-          kind,
-          message: "The export JSON is on your clipboard. It contains no secret values.",
-          tone: "success" as const,
-        };
-      }
-      const text = await readClipboardText();
-      const report = await api.importManaged(text);
-      const summary = `${report.created.length} imported · ${report.skipped.length} skipped`;
-      return {
-        kind,
-        message: report.errors.length
-          ? `${summary} · ${report.errors.length} failed: ${report.errors[0]}`
-          : summary,
-        tone: (report.errors.length ? "warning" : "success") as "warning" | "success",
-      };
-    },
-    onSuccess: ({ kind, message, tone }) => {
-      toast({ title: kind === "export" ? "Export copied" : "Import finished", description: message, tone });
-      refresh();
-    },
-    onError: (error) =>
-      toast({ title: "Transfer failed", description: errorMessage(error), tone: "error" }),
-  });
+  const transfer = {
+    isPending: false,
+    mutate: (kind: "export" | "import") => setTransferMode(kind),
+  };
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -277,20 +248,16 @@ export function ManagedPage() {
             </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="secondary" size="sm" disabled={transfer.isPending}>
+                <Button variant="secondary" size="sm">
                   <Download className="h-3.5 w-3.5" /> Transfer
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                <DropdownMenuItem
-                  onSelect={() => {
-                    if (sorted.length > 0) transfer.mutate("export");
-                  }}
-                >
-                  <Download /> Export to clipboard
+                <DropdownMenuItem onSelect={() => transfer.mutate("export")}>
+                  <Download /> Export as JSON
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => transfer.mutate("import")}>
-                  <Upload /> Import from clipboard
+                  <Upload /> Import JSON
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -407,6 +374,15 @@ export function ManagedPage() {
         onOpenChange={setEditorOpen}
         service={editing}
         allServices={sorted}
+      />
+
+      <TransferDialog
+        mode={transferMode}
+        open={transferMode !== null}
+        onOpenChange={(open) => {
+          if (!open) setTransferMode(null);
+        }}
+        onImported={refresh}
       />
 
       <ConfirmDialog

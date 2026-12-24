@@ -80,8 +80,9 @@ version state. Provider failures are collected as warnings, not fatal errors.
   `max_restart_attempts`; the budget refills after a minute of healthy running. A manual stop or
   start clears the counter through the intentional-stop flag.
 - `group` labels let related services start and stop together from one button.
-- `export()`/`import()` move definitions between machines as JSON on the clipboard. Secret values are
-  never exported; they are re-entered per machine, and startup dependencies are remapped to the new ids.
+- `export()`/`import()` move definitions between machines as JSON through a dialog, so WebView2's
+  clipboard-read permission is not required. Secret values are never exported; they are re-entered
+  per machine, and startup dependencies are remapped to the new ids.
 - On explicit application quit, owned managed processes are stopped through the same graceful path
   before exit; a failure is logged rather than escalating to force.
 
