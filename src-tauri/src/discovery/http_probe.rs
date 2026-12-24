@@ -139,21 +139,7 @@ pub async fn probe(
         };
     }
 
-    // Well-known TLS ports are probed with HTTPS first, but a disabled probing
-    // mode is a hard limit: it is never used even as a fallback.
-    let https_first = matches!(port, 443 | 8443 | 9443);
-    let ordered: [HttpProtocol; 2] = if https_first {
-        [HttpProtocol::Https, HttpProtocol::Http]
-    } else {
-        [HttpProtocol::Http, HttpProtocol::Https]
-    };
-    let protocols: Vec<HttpProtocol> = ordered
-        .into_iter()
-        .filter(|protocol| match protocol {
-            HttpProtocol::Http => settings.probe_http,
-            HttpProtocol::Https => settings.probe_https,
-        })
-        .collect();
+    let protocols = probe_protocols(port, settings);
 
     let mut last_error: Option<String> = None;
     let mut tls_error = false;
@@ -186,6 +172,24 @@ pub async fn probe(
         error: last_error,
         ..ProbeOutcome::default()
     }
+}
+
+/// Protocols to try for a port, in order. Well-known TLS ports prefer HTTPS,
+/// everything else prefers HTTP, and a disabled mode is a hard limit: it is
+/// never used, not even as a fallback.
+fn probe_protocols(port: u16, settings: &Settings) -> Vec<HttpProtocol> {
+    let ordered: [HttpProtocol; 2] = if matches!(port, 443 | 8443 | 9443) {
+        [HttpProtocol::Https, HttpProtocol::Http]
+    } else {
+        [HttpProtocol::Http, HttpProtocol::Https]
+    };
+    ordered
+        .into_iter()
+        .filter(|protocol| match protocol {
+            HttpProtocol::Http => settings.probe_http,
+            HttpProtocol::Https => settings.probe_https,
+        })
+        .collect()
 }
 
 async fn probe_once(
@@ -334,6 +338,41 @@ mod tests {
     fn extracts_and_decodes_title() {
         let title = extract_title("<html><head><title> My &amp; App </title></head></html>");
         assert_eq!(title.as_deref(), Some("My & App"));
+    }
+
+    #[test]
+    fn tls_ports_prefer_https_only_when_enabled() {
+        let both = Settings::default();
+        assert_eq!(
+            probe_protocols(443, &both),
+            vec![HttpProtocol::Https, HttpProtocol::Http]
+        );
+        assert_eq!(
+            probe_protocols(3000, &both),
+            vec![HttpProtocol::Http, HttpProtocol::Https]
+        );
+
+        // Regression: a disabled HTTPS mode used to be ignored on TLS ports.
+        let http_only = Settings {
+            probe_https: false,
+            ..Settings::default()
+        };
+        assert_eq!(probe_protocols(443, &http_only), vec![HttpProtocol::Http]);
+        assert_eq!(probe_protocols(8443, &http_only), vec![HttpProtocol::Http]);
+
+        let https_only = Settings {
+            probe_http: false,
+            ..Settings::default()
+        };
+        let https_only_protocols = probe_protocols(3000, &https_only);
+        assert_eq!(https_only_protocols, vec![HttpProtocol::Https]);
+
+        let none = Settings {
+            probe_http: false,
+            probe_https: false,
+            ..Settings::default()
+        };
+        assert!(probe_protocols(443, &none).is_empty());
     }
 
     #[test]

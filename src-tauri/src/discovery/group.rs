@@ -402,7 +402,9 @@ mod tests {
         let one = windows_fingerprint(Some(&process), 1, 3000, Transport::Tcp);
         let mut other = process;
         other.pid = 2;
-        assert_eq!(one, windows_fingerprint(Some(&other), 2, 3000, Transport::Tcp));
-        assert_ne!(one, windows_fingerprint(Some(&other), 2, 3000, Transport::Udp));
+        let tcp = windows_fingerprint(Some(&other), 2, 3000, Transport::Tcp);
+        let udp = windows_fingerprint(Some(&other), 2, 3000, Transport::Udp);
+        assert_eq!(one, tcp);
+        assert_ne!(one, udp);
     }
 }

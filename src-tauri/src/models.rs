@@ -433,15 +433,6 @@ pub enum RestartPolicy {
     OnFailure,
 }
 
-impl RestartPolicy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Never => "never",
-            Self::OnFailure => "on-failure",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvVarInfo {
@@ -875,3 +866,57 @@ pub const EVENT_PROVIDER_UPDATED: &str = "providers://updated";
 pub const EVENT_REFRESH_REQUESTED: &str = "app://refresh-requested";
 pub const EVENT_NOTIFICATION: &str = "app://notification";
 pub const EVENT_SETTINGS_UPDATED: &str = "settings://updated";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A definition written by LocalDock 0.1.0, before `group`,
+    /// `restartPolicy`, and `maxRestartAttempts` existed. Rows stored in SQLite
+    /// by an older build must still load.
+    const LEGACY_DEFINITION: &str = r#"{
+        "id": "svc-1",
+        "name": "api",
+        "projectDirectory": null,
+        "executable": "C:\\tools\\node.exe",
+        "arguments": ["server.js"],
+        "environment": [],
+        "workingDirectory": null,
+        "expectedPort": 3000,
+        "healthCheckUrl": null,
+        "startupDependencies": [],
+        "startupTimeoutSecs": 30,
+        "shutdownStrategy": "window-close",
+        "autoStart": false,
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-01T00:00:00Z"
+    }"#;
+
+    #[test]
+    fn legacy_definitions_load_with_restart_defaults() {
+        let definition: ManagedServiceDefinition =
+            serde_json::from_str(LEGACY_DEFINITION).expect("legacy row should deserialize");
+        assert_eq!(definition.restart_policy, RestartPolicy::Never);
+        assert_eq!(definition.max_restart_attempts, 3);
+        assert_eq!(definition.group, None);
+        assert_eq!(definition.name, "api");
+    }
+
+    #[test]
+    fn restart_policy_round_trips_as_kebab_case() {
+        let encoded = serde_json::to_string(&RestartPolicy::OnFailure).unwrap();
+        assert_eq!(encoded, "\"on-failure\"");
+        let decoded: RestartPolicy = serde_json::from_str("\"on-failure\"").unwrap();
+        assert_eq!(decoded, RestartPolicy::OnFailure);
+    }
+
+    #[test]
+    fn transport_round_trips_and_orders_tcp_first() {
+        assert_eq!(serde_json::to_string(&Transport::Udp).unwrap(), "\"udp\"");
+        let decoded: Transport = serde_json::from_str("\"tcp\"").unwrap();
+        assert_eq!(decoded, Transport::Tcp);
+        assert!(!Transport::Udp.is_http_capable());
+        assert!(Transport::Tcp.is_http_capable());
+        assert!(Transport::Tcp < Transport::Udp);
+    }
+}

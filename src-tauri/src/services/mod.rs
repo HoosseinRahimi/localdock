@@ -14,8 +14,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::models::{
     EnvVarInfo, EnvVarInput, HealthInfo, HealthStatus, ImportReport, LogEntry, ManagedLogEvent,
     ManagedLogs, ManagedRuntime, ManagedService, ManagedServiceBundle, ManagedServiceDefinition,
-    ManagedServiceInput, ManagedState, RestartPolicy, Settings, ShutdownStrategy, EVENT_MANAGED_LOG,
-    EVENT_MANAGED_UPDATED,
+    ManagedServiceInput, ManagedState, RestartPolicy, Settings, ShutdownStrategy,
+    EVENT_MANAGED_LOG, EVENT_MANAGED_UPDATED,
 };
 use crate::storage::{SecretStore, Store};
 use crate::util::{now_rfc3339, parse_rfc3339, redact_values, safe_label};
@@ -1713,6 +1713,76 @@ mod tests {
         assert!(truncated.ends_with("… [truncated]"));
         assert!(truncated.len() <= LOG_LINE_LIMIT + "… [truncated]".len());
         assert_eq!(truncate_log_line("short".into(), LOG_LINE_LIMIT), "short");
+    }
+
+    fn definition_with_secrets() -> ManagedServiceDefinition {
+        ManagedServiceDefinition {
+            id: "svc-1".into(),
+            name: "api".into(),
+            project_directory: None,
+            executable: "C:\\tools\\node.exe".into(),
+            arguments: vec!["server.js".into()],
+            environment: vec![
+                EnvVarInfo {
+                    key: "API_KEY".into(),
+                    is_secret: true,
+                    has_value: true,
+                    value: None,
+                },
+                EnvVarInfo {
+                    key: "NODE_ENV".into(),
+                    is_secret: false,
+                    has_value: true,
+                    value: Some("production".into()),
+                },
+            ],
+            working_directory: None,
+            expected_port: Some(3000),
+            health_check_url: None,
+            startup_dependencies: vec!["svc-0".into()],
+            startup_timeout_secs: 30,
+            shutdown_strategy: ShutdownStrategy::WindowClose,
+            auto_start: false,
+            group: Some("shop".into()),
+            restart_policy: RestartPolicy::OnFailure,
+            max_restart_attempts: 4,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn restart_backoff_grows_then_caps() {
+        assert_eq!(restart_delay_seconds(0), 1);
+        assert_eq!(restart_delay_seconds(1), 2);
+        assert_eq!(restart_delay_seconds(2), 4);
+        assert_eq!(restart_delay_seconds(3), 8);
+        assert_eq!(restart_delay_seconds(4), 16);
+        assert_eq!(restart_delay_seconds(5), 30);
+        assert_eq!(restart_delay_seconds(99), 30);
+    }
+
+    #[test]
+    fn exported_input_never_carries_secret_values() {
+        let input = input_from_definition(&definition_with_secrets());
+        let secret = input
+            .environment
+            .iter()
+            .find(|variable| variable.is_secret)
+            .unwrap();
+        assert!(secret.value.is_none());
+        assert_eq!(secret.key, "API_KEY");
+        let plain = input
+            .environment
+            .iter()
+            .find(|variable| !variable.is_secret)
+            .unwrap();
+        assert_eq!(plain.value.as_deref(), Some("production"));
+        assert_eq!(input.group.as_deref(), Some("shop"));
+        assert_eq!(input.restart_policy, RestartPolicy::OnFailure);
+        assert_eq!(input.max_restart_attempts, 4);
+        assert_eq!(input.startup_dependencies.len(), 1);
+        assert_eq!(input.startup_dependencies[0], "svc-0");
     }
 
     #[test]

@@ -257,14 +257,16 @@ pub fn enumerate_tcp_listeners() -> Result<Vec<RawListener>, String> {
 pub fn enumerate_udp_listeners() -> Result<Vec<RawListener>, String> {
     let mut listeners = Vec::new();
     let v4 = unsafe { udp_table(AF_INET as u32, UDP_TABLE_OWNER_PID) }
-        .map_err(|code| format!("GetExtendedUdpTable(AF_INET) failed with Win32 error {code}"))?;
+        .map_err(|code| format!("GetExtendedUdpTable(AF_INET) failed: {code}"))?;
     if v4.len() >= 4 {
         let count = u32::from_ne_bytes([v4[0], v4[1], v4[2], v4[3]]) as usize;
         let row_size = std::mem::size_of::<Udp4Row>();
         if count <= 1_000_000 && 4 + count.saturating_mul(row_size) <= v4.len() {
             for index in 0..count {
                 let row = unsafe {
-                    std::ptr::read_unaligned(v4.as_ptr().add(4 + index * row_size) as *const Udp4Row)
+                    let offset = 4 + index * row_size;
+                    let ptr = v4.as_ptr().add(offset) as *const Udp4Row;
+                    std::ptr::read_unaligned(ptr)
                 };
                 let port = u16::from_be((row.local_port & 0xffff) as u16);
                 if port == 0 || row.pid == 0 {
@@ -284,14 +286,16 @@ pub fn enumerate_udp_listeners() -> Result<Vec<RawListener>, String> {
     }
 
     let v6 = unsafe { udp_table(AF_INET6 as u32, UDP_TABLE_OWNER_PID) }
-        .map_err(|code| format!("GetExtendedUdpTable(AF_INET6) failed with Win32 error {code}"))?;
+        .map_err(|code| format!("GetExtendedUdpTable(AF_INET6) failed: {code}"))?;
     if v6.len() >= 4 {
         let count = u32::from_ne_bytes([v6[0], v6[1], v6[2], v6[3]]) as usize;
         let row_size = std::mem::size_of::<Udp6Row>();
         if count <= 1_000_000 && 4 + count.saturating_mul(row_size) <= v6.len() {
             for index in 0..count {
                 let row = unsafe {
-                    std::ptr::read_unaligned(v6.as_ptr().add(4 + index * row_size) as *const Udp6Row)
+                    let offset = 4 + index * row_size;
+                    let ptr = v6.as_ptr().add(offset) as *const Udp6Row;
+                    std::ptr::read_unaligned(ptr)
                 };
                 let port = u16::from_be((row.local_port & 0xffff) as u16);
                 if port == 0 || row.pid == 0 {

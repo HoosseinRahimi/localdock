@@ -496,7 +496,8 @@ impl DiscoveryEngine {
                 guard.extend(first_seen.clone());
             })
             .ok();
-        self.prune_health_history(pending.iter().map(|service| service.id.as_str()));
+        let live_ids = pending.iter().map(|service| service.id.as_str());
+        self.prune_health_history(live_ids);
 
         services.sort_by(|a, b| {
             (a.primary_port, provider_rank(&a.provider), &a.name).cmp(&(
@@ -743,7 +744,10 @@ impl DiscoveryEngine {
                 // seen unhealthy is already reported by its warnings.
                 if !first
                     && is_bad
-                    && matches!(previous, Some(HealthStatus::Healthy | HealthStatus::Degraded))
+                    && matches!(
+                        previous,
+                        Some(HealthStatus::Healthy | HealthStatus::Degraded)
+                    )
                 {
                     unhealthy.push(service.clone());
                 }
@@ -772,7 +776,8 @@ impl DiscoveryEngine {
                 .collect();
             if !first {
                 for service in &snapshot.services {
-                    if current.contains(&service.fingerprint) && !known.contains(&service.fingerprint)
+                    if current.contains(&service.fingerprint)
+                        && !known.contains(&service.fingerprint)
                     {
                         exposed.push(service.clone());
                     }

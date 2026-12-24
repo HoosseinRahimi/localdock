@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Typecheck, tests and build
+  frontend:
+    name: Frontend typecheck, tests and bundle
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,17 +38,47 @@ jobs:
       - name: Production frontend bundle
         run: pnpm build
 
+  rust-format:
+    name: Rust formatting
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --check
+        working-directory: src-tauri
+
+  rust-tests:
+    name: Rust lints and unit tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      # `tauri::generate_context!` embeds the frontend bundle, so `dist/` must
+      # exist before the Rust crate is compiled or tested.
+      - name: Build frontend bundle for the embedded assets
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-
-      - name: Rust formatting
-        run: cargo fmt --check
-        working-directory: src-tauri
 
       - name: Rust lints
         run: cargo clippy --all-targets
