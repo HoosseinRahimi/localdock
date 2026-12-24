@@ -23,7 +23,7 @@ use crate::providers::ProviderManager;
 use crate::services::ManagedManager;
 use crate::storage::Store;
 use crate::util::{now_rfc3339, now_unix};
-use crate::{security, winapi};
+use crate::winapi;
 
 use self::classify::{classify, ClassifyInput};
 use self::group::{
@@ -904,22 +904,6 @@ impl Default for DiscoveryEventReason {
     fn default() -> Self {
         Self::Timer
     }
-}
-
-pub fn service_supports_dashboard(service: &DiscoveredService) -> bool {
-    matches!(
-        service.kind,
-        ServiceKind::WebDashboard | ServiceKind::HttpApi | ServiceKind::DevServer
-    ) && service.url.is_some()
-        && matches!(
-            service.protocol,
-            Some(HttpProtocol::Http) | Some(HttpProtocol::Https)
-        )
-        && security::validate_dashboard_url(
-            &service.url.clone().unwrap_or_default(),
-            &Settings::default(),
-        )
-        .is_ok()
 }
 
 #[cfg(test)]

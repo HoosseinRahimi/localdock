@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::error::{ApiError, ApiResult};
-use crate::models::{DiscoveredService, ProcessAccess, ProcessDetails, ProcessInfo, ServiceKind};
+use crate::models::{DiscoveredService, ProcessAccess, ProcessDetails, ProcessInfo};
 use crate::util::{is_critical_process, redact_sensitive_text};
 
 /// Owns the single sysinfo `System` instance. Refreshing is serialized so CPU
@@ -296,13 +296,6 @@ pub fn aggregate_resources(
         }
     }
     ((cpu * 10.0).round() / 10.0, memory)
-}
-
-/// Used by classification and UI to distinguish "probably a development
-/// service" hints from web-dashboard evidence.
-pub fn process_hint(process: &ProcessInfo) -> Option<ServiceKind> {
-    let _ = process;
-    None
 }
 
 #[cfg(test)]

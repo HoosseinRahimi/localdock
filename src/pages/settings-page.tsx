@@ -167,12 +167,12 @@ export function SettingsPage() {
                 <Input
                   type="number"
                   min={2}
-                  max={60}
+                  max={120}
                   value={draft.refreshIntervalSeconds}
                   onChange={(event) =>
                     update({
                       refreshIntervalSeconds: Math.min(
-                        60,
+                        120,
                         Math.max(2, Number(event.target.value) || 6),
                       ),
                     })

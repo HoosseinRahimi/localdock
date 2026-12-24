@@ -17,7 +17,7 @@ use crate::processes::{self, ProcessSampler, ProcessUniverse};
 use crate::providers::ProviderManager;
 use crate::services::ManagedManager;
 use crate::storage::Store;
-use crate::util::{now_rfc3339, safe_label};
+use crate::util::safe_label;
 
 pub struct AppState {
     pub app: AppHandle,
@@ -587,30 +587,3 @@ fn refresh_after_action(engine: Arc<DiscoveryEngine>) {
     });
 }
 
-/// Serialize current settings into a timestamped line for support logs without
-/// secret material (Settings contains no secret values by design).
-pub fn settings_summary(settings: &Settings) -> String {
-    format!(
-        "refresh={}s theme={:?} probe_http={} probe_https={} timeout={}ms concurrency={}",
-        settings.refresh_interval_seconds,
-        settings.theme,
-        settings.probe_http,
-        settings.probe_https,
-        settings.probe_timeout_ms,
-        settings.probe_concurrency
-    )
-}
-
-pub fn bootstrap_log_line(app: &AppInfo) -> String {
-    format!(
-        "LocalDock {} started ({} {}), data={}, logs={}, db={}, built={} @ {}",
-        app.version,
-        app.platform,
-        app.arch,
-        app.data_dir,
-        app.log_dir,
-        app.database_path,
-        app.build_profile,
-        now_rfc3339()
-    )
-}
