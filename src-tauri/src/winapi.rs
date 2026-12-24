@@ -343,7 +343,13 @@ pub fn open_query_handle(pid: u32) -> AccessHandle {
     }
 }
 
-pub fn query_image_path_handle(handle: HANDLE) -> Option<String> {
+/// `handle` must be an open process handle with query access; passing a closed
+/// or unrelated handle is undefined behaviour.
+///
+/// # Safety
+///
+/// The caller must keep the handle alive for the duration of the call.
+pub unsafe fn query_image_path_handle(handle: HANDLE) -> Option<String> {
     let mut buffer = vec![0u16; 32_768];
     let mut size = buffer.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) };
@@ -357,7 +363,7 @@ pub fn query_image_path_handle(handle: HANDLE) -> Option<String> {
 pub fn query_image_path(pid: u32) -> Option<String> {
     match open_query_handle(pid) {
         AccessHandle::Opened(handle) => {
-            let path = query_image_path_handle(handle);
+            let path = unsafe { query_image_path_handle(handle) };
             unsafe { CloseHandle(handle) };
             path
         }
@@ -368,7 +374,7 @@ pub fn query_image_path(pid: u32) -> Option<String> {
 pub fn process_access(pid: u32) -> crate::models::ProcessAccess {
     match open_query_handle(pid) {
         AccessHandle::Opened(handle) => {
-            let path = query_image_path_handle(handle);
+            let path = unsafe { query_image_path_handle(handle) };
             unsafe { CloseHandle(handle) };
             if path.is_some() {
                 crate::models::ProcessAccess::Full
