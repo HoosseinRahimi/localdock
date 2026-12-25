@@ -26,6 +26,12 @@ pub struct DockerProvider {
     containers: Vec<DockerContainer>,
 }
 
+impl Default for DockerProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DockerProvider {
     pub fn new() -> Self {
         Self {

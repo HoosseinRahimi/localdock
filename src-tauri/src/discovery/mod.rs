@@ -15,8 +15,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::models::{
     AccessLevel, BindScope, DiscoveredService, DiscoveryEvent, DiscoveryEventReason,
     DiscoverySnapshot, DiscoveryStats, Evidence, HealthInfo, HealthSample, HealthStatus,
-    HttpProtocol, ListenerEndpoint, ProcessInfo, ProviderCapabilities, ProviderStatus, ServiceKind,
-    Settings, Transport, EVENT_DISCOVERY_UPDATED,
+    ListenerEndpoint, ProcessInfo, ProviderCapabilities, ProviderStatus, ServiceKind, Settings,
+    Transport, EVENT_DISCOVERY_UPDATED,
 };
 use crate::processes::{aggregate_resources, enrich_with_managed, ProcessSampler, ProcessUniverse};
 use crate::providers::ProviderManager;
@@ -897,12 +897,6 @@ fn empty_universe() -> ProcessUniverse {
         system_memory_used_bytes: 0,
         system_memory_total_bytes: 0,
         captured_at: Instant::now(),
-    }
-}
-
-impl Default for DiscoveryEventReason {
-    fn default() -> Self {
-        Self::Timer
     }
 }
 

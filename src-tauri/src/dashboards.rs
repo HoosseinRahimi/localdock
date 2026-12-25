@@ -258,7 +258,7 @@ impl DashboardManager {
             .map(|settings| settings.clone())
             .unwrap_or_default();
         let parsed = validate_dashboard_url(url, &settings)?;
-        tauri_plugin_opener::open_url(parsed.to_string(), None::<&str>)
+        tauri_plugin_opener::open_url(parsed.as_str(), None::<&str>)
             .map_err(|error| ApiError::new("open_external_failed", error.to_string()))
     }
 }

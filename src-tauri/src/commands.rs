@@ -586,4 +586,3 @@ fn refresh_after_action(engine: Arc<DiscoveryEngine>) {
         engine.scan(DiscoveryEventReason::ProcessAction, true).await;
     });
 }
-

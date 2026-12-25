@@ -119,13 +119,7 @@ pub fn classify(input: ClassifyInput<'_>) -> Classification {
         let mut kind = match family {
             Family::Database => ServiceKind::Database,
             Family::Infrastructure => ServiceKind::Infrastructure,
-            Family::DevServer => {
-                if input.probe.is_http {
-                    ServiceKind::DevServer
-                } else {
-                    ServiceKind::DevServer
-                }
-            }
+            Family::DevServer => ServiceKind::DevServer,
             Family::WebDashboard => {
                 if input.probe.is_http {
                     ServiceKind::WebDashboard
@@ -163,7 +157,7 @@ pub fn classify(input: ClassifyInput<'_>) -> Classification {
         let title = title.filter(|value| !value.trim().is_empty());
         let name = title
             .as_deref()
-            .map(|value| sanitize_name(value))
+            .map(sanitize_name)
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| format!("{} on :{}", framework.label(), input.port));
         append_process_warnings(input.process, &mut warnings);
@@ -225,7 +219,7 @@ pub fn classify(input: ClassifyInput<'_>) -> Classification {
         let title = title.filter(|value| !value.trim().is_empty());
         let name = title
             .as_deref()
-            .map(|value| sanitize_name(value))
+            .map(sanitize_name)
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| {
                 if kind == ServiceKind::HttpApi {

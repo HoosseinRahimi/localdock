@@ -21,6 +21,12 @@ pub struct WslProvider {
     distributions: Vec<WslDistribution>,
 }
 
+impl Default for WslProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WslProvider {
     pub fn new() -> Self {
         Self {
