@@ -224,6 +224,20 @@ impl DashboardManager {
         webview.eval(script).map_err(webview_error)
     }
 
+    /// Scale the embedded page between 50% and 300%. The value is clamped by the
+    /// caller and validated here so a compromised renderer cannot pass NaN.
+    pub fn set_zoom(&self, label: &str, scale: f64) -> ApiResult<()> {
+        validate_label(label)?;
+        if !scale.is_finite() || !(0.5..=3.0).contains(&scale) {
+            return Err(ApiError::validation("Zoom must be between 50% and 300%."));
+        }
+        let webview = self
+            .app
+            .get_webview(label)
+            .ok_or_else(|| ApiError::not_found("Dashboard tab was not found."))?;
+        webview.set_zoom(scale).map_err(webview_error)
+    }
+
     pub fn close(&self, label: &str) -> ApiResult<()> {
         validate_label(label)?;
         if let Some(webview) = self.app.get_webview(label) {

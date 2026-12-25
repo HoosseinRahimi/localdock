@@ -1661,7 +1661,11 @@ impl ManagedManager {
             .append(true)
             .open(&path)
         {
-            let _ = writeln!(file, "{} [{}] {}", entry.timestamp, entry.stream, entry.text);
+            let _ = writeln!(
+                file,
+                "{} [{}] {}",
+                entry.timestamp, entry.stream, entry.text
+            );
         }
     }
 
@@ -2129,13 +2133,14 @@ mod tests {
         assert_eq!(started.runtime.health.status, HealthStatus::Healthy);
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut exported = String::new();
         loop {
-            exported = manager.export_logs(&id, 200).expect("logs should export");
+            let exported = manager.export_logs(&id, 200).expect("logs should export");
             if exported.contains("managed fixture listening") {
                 break;
             }
-            assert!(Instant::now() < deadline, "fixture never logged: {exported}");
+            if Instant::now() >= deadline {
+                panic!("fixture never logged: {exported}");
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let captured = host

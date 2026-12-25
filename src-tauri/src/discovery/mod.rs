@@ -921,7 +921,12 @@ fn empty_universe() -> ProcessUniverse {
     }
 }
 
-fn notify_allowed(cooldown: &HashMap<String, i64>, fingerprint: &str, kind: &str, now: i64) -> bool {
+fn notify_allowed(
+    cooldown: &HashMap<String, i64>,
+    fingerprint: &str,
+    kind: &str,
+    now: i64,
+) -> bool {
     match cooldown.get(&format!("{kind}:{fingerprint}")) {
         Some(last) => now - *last >= NOTIFY_COOLDOWN_SECS,
         None => true,

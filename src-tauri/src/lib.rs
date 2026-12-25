@@ -203,6 +203,7 @@ pub fn run() {
             commands::navigate_dashboard,
             commands::reload_dashboard,
             commands::dashboard_history,
+            commands::set_dashboard_zoom,
             commands::close_dashboard,
             commands::list_dashboard_sessions,
             commands::open_external_url,

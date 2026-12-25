@@ -543,6 +543,11 @@ pub fn dashboard_history(
 }
 
 #[tauri::command]
+pub fn set_dashboard_zoom(state: State<'_, AppState>, label: String, scale: f64) -> ApiResult<()> {
+    state.dashboards.set_zoom(&label, scale)
+}
+
+#[tauri::command]
 pub fn close_dashboard(state: State<'_, AppState>, label: String) -> ApiResult<()> {
     state.dashboards.close(&label)
 }

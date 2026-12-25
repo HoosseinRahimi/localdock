@@ -137,6 +137,8 @@ export const api = {
   navigateDashboard: (label: string, url: string) =>
     call<DashboardSession>("navigate_dashboard", { label, url }),
   reloadDashboard: (label: string) => call<void>("reload_dashboard", { label }),
+  setDashboardZoom: (label: string, scale: number) =>
+    call<void>("set_dashboard_zoom", { label, scale }),
   dashboardHistory: (label: string, direction: "back" | "forward") =>
     call<void>("dashboard_history", { label, direction }),
   closeDashboard: (label: string) => call<void>("close_dashboard", { label }),
