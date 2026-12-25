@@ -111,8 +111,12 @@ export const api = {
   startManagedGroup: (group: string) =>
     call<ActionResult[]>("start_managed_group", { group }),
   stopManagedGroup: (group: string) => call<ActionResult[]>("stop_managed_group", { group }),
+  renameManagedGroup: (from: string, to: string) =>
+    call<number>("rename_managed_group", { from, to }),
   exportManaged: () => call<string>("export_managed_services"),
   importManaged: (json: string) => call<ImportReport>("import_managed_services", { json }),
+  exportManagedLogs: (id: string, lines?: number) =>
+    call<string>("export_managed_logs", { id, lines }),
   managedLogs: (id: string, limit = 400) =>
     call<ManagedLogs>("get_managed_logs", { id, limit }),
   allManagedLogs: (limitPerService = 200) =>

@@ -113,6 +113,25 @@ export function CommandPalette() {
     }
   };
 
+  const groupAction = async (group: string, kind: "start" | "stop") => {
+    try {
+      const results =
+        kind === "start"
+          ? await api.startManagedGroup(group)
+          : await api.stopManagedGroup(group);
+      const failures = results.filter((result) => !result.ok).length;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.managed });
+      toast({
+        title: `${kind === "start" ? "Started" : "Stopped"} ${
+          results.length - failures
+        } of ${results.length} in ${group}`,
+        tone: failures ? "warning" : "success",
+      });
+    } catch (error) {
+      toast({ title: "Group action failed", description: errorMessage(error), tone: "error" });
+    }
+  };
+
   const commands = useMemo<Command[]>(() => {
     const navigation: Command[] = pages.map((entry) => ({
       id: `page-${entry.page}`,
@@ -216,6 +235,33 @@ export function CommandPalette() {
       return commandsForService;
     });
 
+    const groupNames = Array.from(
+      new Set(
+        (managed ?? [])
+          .map((service) => service.definition.group)
+          .filter((group): group is string => Boolean(group)),
+      ),
+    ).sort((a, b) => a.localeCompare(b));
+
+    const groupCommands: Command[] = groupNames.flatMap((group) => [
+      {
+        id: `group-start-${group}`,
+        group: "Groups",
+        label: `Start group ${group}`,
+        icon: Play,
+        keywords: `group start ${group} managed`,
+        perform: () => void groupAction(group, "start"),
+      },
+      {
+        id: `group-stop-${group}`,
+        group: "Groups",
+        label: `Stop group ${group}`,
+        icon: Square,
+        keywords: `group stop ${group} managed`,
+        perform: () => void groupAction(group, "stop"),
+      },
+    ]);
+
     const tabCommands: Command[] = tabs.map((tab) => ({
       id: `tab-${tab.id}`,
       group: "Dashboards",
@@ -252,6 +298,7 @@ export function CommandPalette() {
       ...navigation,
       ...actions,
       ...serviceCommands,
+      ...groupCommands,
       ...managedCommands,
       ...tabCommands,
       ...extras,
@@ -261,7 +308,7 @@ export function CommandPalette() {
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     if (!needle) {
-      const priority = ["Navigate", "Actions", "Services", "Managed", "Dashboards"];
+      const priority = ["Navigate", "Actions", "Services", "Groups", "Managed", "Dashboards"];
       return [...commands].sort(
         (a, b) => priority.indexOf(a.group) - priority.indexOf(b.group),
       );

@@ -298,6 +298,7 @@ export interface ImportReport {
   created: string[];
   skipped: string[];
   errors: string[];
+  needsSecrets: string[];
 }
 
 export interface Settings {

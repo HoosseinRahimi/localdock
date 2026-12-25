@@ -26,7 +26,7 @@ use discovery::DiscoveryEngine;
 use models::{DiscoveryEventReason, Settings, EVENT_REFRESH_REQUESTED};
 use processes::ProcessSampler;
 use providers::ProviderManager;
-use services::ManagedManager;
+use services::{ManagedManager, TauriManagedHost};
 use storage::Store;
 
 static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
@@ -64,7 +64,14 @@ pub fn run() {
                 Settings::default()
             })));
             let sampler = Arc::new(Mutex::new(ProcessSampler::new()));
-            let managed = ManagedManager::new(app_handle.clone(), store.clone(), settings.clone());
+            let managed = ManagedManager::new(
+                Arc::new(TauriManagedHost::new(
+                    app_handle.clone(),
+                    Some(log_dir.join("managed")),
+                )),
+                store.clone(),
+                settings.clone(),
+            );
             let providers = Arc::new(tokio::sync::Mutex::new(ProviderManager::new()));
             let engine = DiscoveryEngine::new(
                 app_handle.clone(),
@@ -179,10 +186,12 @@ pub fn run() {
             commands::stop_all_managed_services,
             commands::start_managed_group,
             commands::stop_managed_group,
+            commands::rename_managed_group,
             commands::export_managed_services,
             commands::import_managed_services,
             commands::get_managed_logs,
             commands::get_all_managed_logs,
+            commands::export_managed_logs,
             commands::clear_managed_logs,
             commands::get_docker_containers,
             commands::docker_container_action,

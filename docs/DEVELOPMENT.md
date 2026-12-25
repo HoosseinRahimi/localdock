@@ -40,6 +40,7 @@ that mode; the UI shows an explicit offline banner rather than fake data.
 | `pnpm tauri build` | Release binary + MSI + NSIS |
 | `cargo test --lib` | Rust unit tests |
 | `cargo check --all-targets` | Full Rust type check |
+| `cargo clippy --all-targets -- -D warnings` | Rust lints (warnings are errors in CI) |
 | `cargo fmt --check` | Formatting check |
 
 ## Disk-space strategy
@@ -146,3 +147,28 @@ expected PIDs and frameworks. The managed fixture prints one stdout line and exp
 - Installers are not code-signed in this repository.
 - The application identifier is `dev.localdock.app`. Changing it changes the data directory and
   breaks upgrades.
+- Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds both installers on
+  `windows-latest`, uploads them as workflow artifacts, and attaches them to the GitHub release.
+  The workflow can also be started by hand from the Actions tab.
+
+## Code signing
+
+Unsigned installers trigger a SmartScreen warning on first launch. To sign them, obtain an
+Authenticode certificate and pick one of:
+
+1. Import the certificate into the build user's Windows certificate store and set
+   `bundle.windows.certificateThumbprint` (plus `digestAlgorithm` and `timestampUrl`) in
+   `src-tauri/tauri.conf.json`; or
+2. Set `bundle.windows.signCommand` to a command that signs `%1`, for example a `signtool.exe`
+   invocation.
+
+For CI, store the base64-encoded `.pfx` and its password as repository secrets (never in the
+repository), import it into the runner's certificate store before `pnpm tauri build`, and read the
+thumbprint from the imported certificate.
+
+## Integration tests
+
+`services::tests` starts real child processes when `node` is on `PATH` and skips otherwise. They
+cover the managed-service lifecycle (`start` → health → log capture → force stop) and the
+on-failure restart budget, using `tests/fixtures/managed_server.cjs`. They run as part of
+`cargo test --lib`.

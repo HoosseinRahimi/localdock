@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDownToLine,
+  Copy,
   FileText,
   Pause,
   Play,
@@ -17,7 +18,7 @@ import { Input, Select } from "@/components/ui/input";
 import { EmptyState } from "@/components/ui/misc";
 import { api, errorMessage, onManagedLog } from "@/lib/ipc";
 import { queryKeys } from "@/lib/query-client";
-import { formatClock } from "@/lib/format";
+import { copiesText, formatClock } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useManagedServices } from "@/hooks/use-data";
 import { useUiStore } from "@/stores/ui-store";
@@ -145,6 +146,29 @@ export function LogsPage() {
     }
   };
 
+  const exportLogs = async () => {
+    try {
+      if (selected === "all") {
+        const chunks = await Promise.all(
+          (services ?? []).map(async (entry) => {
+            const text = await api.exportManagedLogs(entry.definition.id);
+            return `===== ${entry.definition.name} =====\n${text}`;
+          }),
+        );
+        await copiesText(chunks.join("\n\n"));
+      } else {
+        await copiesText(await api.exportManagedLogs(selected));
+      }
+      toast({
+        title: "Logs copied to the clipboard",
+        description: "Persisted log files, including lines older than the visible buffer.",
+        tone: "success",
+      });
+    } catch (error) {
+      toast({ title: "Export failed", description: errorMessage(error), tone: "error" });
+    }
+  };
+
   const streams = Array.from(new Set(entries.map((event) => event.entry.stream)));
   const currentService = services?.find((entry) => entry.definition.id === selected);
   const hasServices = (services?.length ?? 0) > 0;
@@ -171,6 +195,14 @@ export function LogsPage() {
             >
               {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
               {paused ? "Resume" : "Pause"}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void exportLogs()}
+              disabled={(services?.length ?? 0) === 0}
+            >
+              <Copy className="h-3.5 w-3.5" /> Export
             </Button>
             <Button variant="ghost" size="sm" onClick={() => void clear()}>
               <Trash2 className="h-3.5 w-3.5" /> Clear

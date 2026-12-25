@@ -831,6 +831,10 @@ pub struct ImportReport {
     pub created: Vec<String>,
     pub skipped: Vec<String>,
     pub errors: Vec<String>,
+    /// Imported services that declare secret variables; their values must be
+    /// re-entered on this machine because exports never carry them.
+    #[serde(default)]
+    pub needs_secrets: Vec<String>,
 }
 
 impl ImportReport {
@@ -839,6 +843,7 @@ impl ImportReport {
             created: Vec::new(),
             skipped: Vec::new(),
             errors: Vec::new(),
+            needs_secrets: Vec::new(),
         }
     }
 }

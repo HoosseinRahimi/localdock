@@ -38,6 +38,10 @@ const PROVIDER_WSL: &str = "wsl";
 /// Health samples retained per service for the UI sparkline (~3 minutes at the
 /// default refresh interval).
 const HEALTH_HISTORY_LEN: usize = 32;
+/// Consecutive unhealthy scans required before an "unhealthy" notification.
+const UNHEALTHY_CONFIRM_SCANS: u32 = 2;
+/// Minimum seconds between two notifications of the same kind for one service.
+const NOTIFY_COOLDOWN_SECS: i64 = 600;
 
 pub struct DiscoveryEngine {
     app: AppHandle,
@@ -52,6 +56,8 @@ pub struct DiscoveryEngine {
     known_fingerprints: Mutex<HashSet<String>>,
     known_health: Mutex<HashMap<String, HealthStatus>>,
     known_exposed: Mutex<HashSet<String>>,
+    health_streak: Mutex<HashMap<String, u32>>,
+    notify_cooldown: Mutex<HashMap<String, i64>>,
     health_history: Mutex<HashMap<String, VecDeque<HealthSample>>>,
     scans: AtomicU64,
 }
@@ -93,6 +99,8 @@ impl DiscoveryEngine {
             known_fingerprints: Mutex::new(HashSet::new()),
             known_health: Mutex::new(HashMap::new()),
             known_exposed: Mutex::new(HashSet::new()),
+            health_streak: Mutex::new(HashMap::new()),
+            notify_cooldown: Mutex::new(HashMap::new()),
             health_history: Mutex::new(HashMap::new()),
             scans: AtomicU64::new(0),
         })
@@ -727,37 +735,48 @@ impl DiscoveryEngine {
 
     /// Compare this snapshot against the previous one and return the services
     /// that newly turned unhealthy or newly became reachable beyond loopback.
-    /// State is updated on every scan so a notification fires once per change.
+    /// An unhealthy transition must survive two scans and each change is
+    /// rate-limited per service, so a flapping service cannot spam the tray.
     fn track_state_changes(
         &self,
         snapshot: &DiscoverySnapshot,
     ) -> (Vec<DiscoveredService>, Vec<DiscoveredService>) {
         let mut unhealthy = Vec::new();
         let mut exposed = Vec::new();
+        let now = now_unix();
+        let mut cooldown = self
+            .notify_cooldown
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cooldown.retain(|_, last| now - *last < NOTIFY_COOLDOWN_SECS);
+        let live: HashSet<&str> = snapshot
+            .services
+            .iter()
+            .map(|service| service.fingerprint.as_str())
+            .collect();
         if let Ok(mut health) = self.known_health.lock() {
-            let first = health.is_empty();
+            let mut streaks = self
+                .health_streak
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for service in &snapshot.services {
                 let status = service.health.status;
-                let previous = health.insert(service.fingerprint.clone(), status);
-                let is_bad = matches!(status, HealthStatus::Unhealthy);
-                // Only a healthy -> unhealthy transition is news; a service first
-                // seen unhealthy is already reported by its warnings.
-                if !first
-                    && is_bad
-                    && matches!(
-                        previous,
-                        Some(HealthStatus::Healthy | HealthStatus::Degraded)
-                    )
+                health.insert(service.fingerprint.clone(), status);
+                if !matches!(status, HealthStatus::Unhealthy) {
+                    streaks.remove(&service.fingerprint);
+                    continue;
+                }
+                let streak = streaks.entry(service.fingerprint.clone()).or_insert(0);
+                *streak += 1;
+                if *streak == UNHEALTHY_CONFIRM_SCANS
+                    && notify_allowed(&cooldown, &service.fingerprint, "unhealthy", now)
                 {
+                    cooldown.insert(format!("unhealthy:{}", service.fingerprint), now);
                     unhealthy.push(service.clone());
                 }
             }
-            let live: HashSet<&str> = snapshot
-                .services
-                .iter()
-                .map(|service| service.fingerprint.as_str())
-                .collect();
             health.retain(|fingerprint, _| live.contains(fingerprint.as_str()));
+            streaks.retain(|fingerprint, _| live.contains(fingerprint.as_str()));
         }
         if let Ok(mut known) = self.known_exposed.lock() {
             let first = known.is_empty() && self.scans.load(Ordering::Relaxed) <= 1;
@@ -778,7 +797,9 @@ impl DiscoveryEngine {
                 for service in &snapshot.services {
                     if current.contains(&service.fingerprint)
                         && !known.contains(&service.fingerprint)
+                        && notify_allowed(&cooldown, &service.fingerprint, "exposed", now)
                     {
+                        cooldown.insert(format!("exposed:{}", service.fingerprint), now);
                         exposed.push(service.clone());
                     }
                 }
@@ -900,9 +921,26 @@ fn empty_universe() -> ProcessUniverse {
     }
 }
 
+fn notify_allowed(cooldown: &HashMap<String, i64>, fingerprint: &str, kind: &str, now: i64) -> bool {
+    match cooldown.get(&format!("{kind}:{fingerprint}")) {
+        Some(last) => now - *last >= NOTIFY_COOLDOWN_SECS,
+        None => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_cooldown_is_scoped_and_time_bounded() {
+        let mut cooldown = HashMap::new();
+        assert!(notify_allowed(&cooldown, "fp", "unhealthy", 1_000));
+        cooldown.insert("unhealthy:fp".to_string(), 1_000);
+        assert!(!notify_allowed(&cooldown, "fp", "unhealthy", 1_100));
+        assert!(notify_allowed(&cooldown, "fp", "exposed", 1_100));
+        assert!(notify_allowed(&cooldown, "fp", "unhealthy", 1_600));
+    }
 
     #[test]
     fn provider_ranking_is_stable() {

@@ -9,9 +9,9 @@ use crate::error::{ApiError, ApiResult};
 use crate::models::{
     ActionResult, AppInfo, BootstrapState, ContainerActionRequest, DashboardBounds,
     DashboardSession, DiscoveryEventReason, DiscoverySnapshot, DockerContainer, ForceStopRequest,
-    ImportReport, ManagedLogEvent, ManagedLogs, ManagedService, ManagedServiceBundle,
-    ManagedServiceInput, ProcessDetails, ProcessInfo, ProviderStatus, ServiceMetadata, Settings,
-    StopProcessRequest, WslDistribution, EVENT_SETTINGS_UPDATED,
+    ImportReport, ManagedLogEvent, ManagedLogs, ManagedService, ManagedServiceInput,
+    ProcessDetails, ProcessInfo, ProviderStatus, ServiceMetadata, Settings, StopProcessRequest,
+    WslDistribution, EVENT_SETTINGS_UPDATED,
 };
 use crate::processes::{self, ProcessSampler, ProcessUniverse};
 use crate::providers::ProviderManager;
@@ -338,6 +338,17 @@ pub async fn stop_all_managed_services(state: State<'_, AppState>) -> ApiResult<
 }
 
 #[tauri::command]
+pub fn rename_managed_group(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+) -> ApiResult<usize> {
+    let updated = state.managed.rename_group(&from, &to)?;
+    refresh_after_action(state.engine.clone());
+    Ok(updated)
+}
+
+#[tauri::command]
 pub fn export_managed_services(state: State<'_, AppState>) -> ApiResult<String> {
     let bundle = state.managed.export();
     Ok(serde_json::to_string_pretty(&bundle)?)
@@ -348,14 +359,7 @@ pub fn import_managed_services(
     state: State<'_, AppState>,
     json: String,
 ) -> ApiResult<ImportReport> {
-    if json.len() > 1_000_000 {
-        return Err(ApiError::validation(
-            "The import payload is larger than 1 MB.",
-        ));
-    }
-    let bundle: ManagedServiceBundle = serde_json::from_str(&json).map_err(|error| {
-        ApiError::validation(format!("This is not a LocalDock export: {error}"))
-    })?;
+    let bundle = crate::services::parse_import_payload(&json)?;
     let report = state.managed.import(bundle);
     refresh_after_action(state.engine.clone());
     Ok(report)
@@ -424,6 +428,15 @@ pub fn get_all_managed_logs(
     limit_per_service: Option<usize>,
 ) -> Vec<ManagedLogEvent> {
     state.managed.all_logs(limit_per_service.unwrap_or(200))
+}
+
+#[tauri::command]
+pub fn export_managed_logs(
+    state: State<'_, AppState>,
+    id: String,
+    lines: Option<usize>,
+) -> ApiResult<String> {
+    state.managed.export_logs(&id, lines.unwrap_or(5000))
 }
 
 #[tauri::command]

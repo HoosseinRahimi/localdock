@@ -22,18 +22,67 @@ use crate::util::{now_rfc3339, parse_rfc3339, redact_values, safe_label};
 
 const LOG_CAPACITY: usize = 2500;
 const LOG_LINE_LIMIT: usize = 16_384;
+/// Persisted log file size before it is rotated to `<id>.log.1`.
+const LOG_FILE_LIMIT: usize = 2 * 1024 * 1024;
+const IMPORT_PAYLOAD_LIMIT: usize = 1_000_000;
 const WINDOWS_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Everything the manager needs from the outer shell. Keeping it behind a trait
+/// lets tests drive real child processes without a Tauri application handle.
+pub trait ManagedHost: Send + Sync {
+    fn emit_updated(&self, services: Vec<ManagedService>);
+    fn emit_log(&self, event: ManagedLogEvent);
+    fn notify(&self, title: &str, body: &str);
+    /// Directory for persisted per-service log files; `None` keeps them in memory.
+    fn log_dir(&self) -> Option<PathBuf>;
+}
+
+pub struct TauriManagedHost {
+    app: AppHandle,
+    log_dir: Option<PathBuf>,
+}
+
+impl TauriManagedHost {
+    pub fn new(app: AppHandle, log_dir: Option<PathBuf>) -> Self {
+        Self { app, log_dir }
+    }
+}
+
+impl ManagedHost for TauriManagedHost {
+    fn emit_updated(&self, services: Vec<ManagedService>) {
+        let _ = self.app.emit(EVENT_MANAGED_UPDATED, services);
+    }
+
+    fn emit_log(&self, event: ManagedLogEvent) {
+        let _ = self.app.emit(EVENT_MANAGED_LOG, event);
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        let _ = self
+            .app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show();
+    }
+
+    fn log_dir(&self) -> Option<PathBuf> {
+        self.log_dir.clone()
+    }
+}
 
 pub struct ManagedManager {
     store: Arc<Store>,
     settings: Arc<RwLock<Settings>>,
-    app: AppHandle,
+    host: Arc<dyn ManagedHost>,
     definitions: Mutex<HashMap<String, ManagedServiceDefinition>>,
     runtimes: Mutex<HashMap<String, ManagedRuntime>>,
     children: Mutex<HashMap<String, Arc<AsyncMutex<Option<Child>>>>>,
     stdins: Mutex<HashMap<String, tokio::process::ChildStdin>>,
     logs: Mutex<HashMap<String, VecDeque<LogEntry>>>,
+    log_file_lock: Mutex<()>,
     redaction_secrets: Mutex<HashMap<String, Vec<String>>>,
     intentional_stops: Mutex<HashSet<String>>,
     sequence: AtomicU64,
@@ -42,7 +91,11 @@ pub struct ManagedManager {
 }
 
 impl ManagedManager {
-    pub fn new(app: AppHandle, store: Arc<Store>, settings: Arc<RwLock<Settings>>) -> Arc<Self> {
+    pub fn new(
+        host: Arc<dyn ManagedHost>,
+        store: Arc<Store>,
+        settings: Arc<RwLock<Settings>>,
+    ) -> Arc<Self> {
         let definitions = store
             .list_managed_services()
             .unwrap_or_else(|error| {
@@ -66,12 +119,13 @@ impl ManagedManager {
         Arc::new(Self {
             store,
             settings,
-            app,
+            host,
             definitions: Mutex::new(definitions),
             runtimes: Mutex::new(runtimes),
             children: Mutex::new(HashMap::new()),
             stdins: Mutex::new(HashMap::new()),
             logs: Mutex::new(HashMap::new()),
+            log_file_lock: Mutex::new(()),
             redaction_secrets: Mutex::new(HashMap::new()),
             intentional_stops: Mutex::new(HashSet::new()),
             sequence: AtomicU64::new(1),
@@ -201,11 +255,18 @@ impl ManagedManager {
                 continue;
             }
             let name = definition.name.clone();
+            let needs_secrets = definition
+                .environment
+                .iter()
+                .any(|variable| variable.is_secret);
             match self.create(input_from_definition(&definition)) {
                 Ok(service) => {
                     remapped.insert(definition.id.clone(), service.definition.id.clone());
                     created.push((service.definition.id, definition));
-                    report.created.push(name);
+                    report.created.push(name.clone());
+                    if needs_secrets {
+                        report.needs_secrets.push(name);
+                    }
                 }
                 Err(error) => report.errors.push(format!("{name}: {}", error.message)),
             }
@@ -278,6 +339,53 @@ impl ManagedManager {
         self.get(id)
     }
 
+    /// Move every service in `from` to `to` (case-insensitive). An empty `to`
+    /// removes the group. Only the label changes, so running services are fine.
+    pub fn rename_group(&self, from: &str, to: &str) -> ApiResult<usize> {
+        let target = safe_label(to, "", 48).trim().to_string();
+        let target = if target.is_empty() {
+            None
+        } else {
+            Some(target)
+        };
+        let now = now_rfc3339();
+        let updated: Vec<ManagedServiceDefinition> = {
+            let definitions = self
+                .definitions
+                .lock()
+                .map_err(|_| ApiError::internal("Managed state lock poisoned"))?;
+            definitions
+                .values()
+                .filter(|definition| {
+                    definition
+                        .group
+                        .as_deref()
+                        .map(|group| group.eq_ignore_ascii_case(from))
+                        .unwrap_or(false)
+                })
+                .map(|definition| {
+                    let mut renamed = definition.clone();
+                    renamed.group = target.clone();
+                    renamed.updated_at = now.clone();
+                    renamed
+                })
+                .collect()
+        };
+        if updated.is_empty() {
+            return Err(ApiError::not_found("No managed service uses that group."));
+        }
+        for definition in &updated {
+            self.store.save_managed_service(definition)?;
+        }
+        if let Ok(mut definitions) = self.definitions.lock() {
+            for definition in &updated {
+                definitions.insert(definition.id.clone(), definition.clone());
+            }
+        }
+        self.emit_updated();
+        Ok(updated.len())
+    }
+
     pub fn delete(&self, id: &str) -> ApiResult<()> {
         self.ensure_not_running(id)?;
         let definition = self
@@ -303,6 +411,10 @@ impl ManagedManager {
         }
         if let Ok(mut logs) = self.logs.lock() {
             logs.remove(id);
+        }
+        if let Some(path) = self.log_file_path(id) {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("log.1"));
         }
         self.emit_updated();
         Ok(())
@@ -823,7 +935,37 @@ impl ManagedManager {
         if let Ok(mut logs) = self.logs.lock() {
             logs.remove(id);
         }
+        if let Some(path) = self.log_file_path(id) {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("log.1"));
+        }
         Ok(())
+    }
+
+    /// Tail of the persisted log file for a service, falling back to the
+    /// in-memory ring buffer when no file exists yet.
+    pub fn export_logs(&self, id: &str, max_lines: usize) -> ApiResult<String> {
+        self.get(id)?;
+        let limit = max_lines.clamp(10, 20_000);
+        if let Some(path) = self.log_file_path(id) {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let lines: Vec<&str> = text.lines().collect();
+                let start = lines.len().saturating_sub(limit);
+                return Ok(lines[start..].join("\n"));
+            }
+        }
+        let logs = self
+            .logs
+            .lock()
+            .map_err(|_| ApiError::internal("Log buffer lock poisoned"))?;
+        let entries = logs.get(id).cloned().unwrap_or_default();
+        let start = entries.len().saturating_sub(limit);
+        Ok(entries
+            .iter()
+            .skip(start)
+            .map(|entry| format!("{} [{}] {}", entry.timestamp, entry.stream, entry.text))
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     pub fn all_logs(&self, limit_per_service: usize) -> Vec<ManagedLogEvent> {
@@ -1325,18 +1467,15 @@ impl ManagedManager {
             .unwrap_or(false);
         if notify && !intentional {
             let name = self.display_name(id);
-            let _ = self
-                .app
-                .notification()
-                .builder()
-                .title("Managed service stopped")
-                .body(format!(
+            self.host.notify(
+                "Managed service stopped",
+                &format!(
                     "{name} exited with code {}.",
                     exit_code
                         .map(|code| code.to_string())
                         .unwrap_or_else(|| "unknown".into())
-                ))
-                .show();
+                ),
+            );
         }
         self.schedule_restart(id, exit_code, intentional);
     }
@@ -1475,15 +1614,55 @@ impl ManagedManager {
                 buffer.pop_front();
             }
         }
+        self.write_log_file(id, &entry);
         let service_name = self.display_name(id);
-        let _ = self.app.emit(
-            EVENT_MANAGED_LOG,
-            ManagedLogEvent {
-                service_id: id.to_string(),
-                service_name,
-                entry,
-            },
-        );
+        self.host.emit_log(ManagedLogEvent {
+            service_id: id.to_string(),
+            service_name,
+            entry,
+        });
+    }
+
+    fn log_file_path(&self, id: &str) -> Option<PathBuf> {
+        let dir = self.host.log_dir()?;
+        let safe_id: String = id
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric() || *character == '-')
+            .take(80)
+            .collect();
+        if safe_id.is_empty() {
+            return None;
+        }
+        Some(dir.join(format!("{safe_id}.log")))
+    }
+
+    /// Append the redacted entry to `<log_dir>/<id>.log`, rotating once the file
+    /// passes `LOG_FILE_LIMIT` so a chatty service cannot grow without bound.
+    fn write_log_file(&self, id: &str, entry: &LogEntry) {
+        let Some(path) = self.log_file_path(id) else {
+            return;
+        };
+        let Ok(_guard) = self.log_file_lock.lock() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            if metadata.len() as usize > LOG_FILE_LIMIT {
+                let rotated = path.with_extension("log.1");
+                let _ = std::fs::remove_file(&rotated);
+                let _ = std::fs::rename(&path, &rotated);
+            }
+        }
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "{} [{}] {}", entry.timestamp, entry.stream, entry.text);
+        }
     }
 
     fn set_runtime(&self, id: &str, update: impl FnOnce(&mut ManagedRuntime)) {
@@ -1504,7 +1683,7 @@ impl ManagedManager {
     }
 
     fn emit_updated(&self) {
-        let _ = self.app.emit(EVENT_MANAGED_UPDATED, self.snapshot());
+        self.host.emit_updated(self.snapshot());
     }
 
     fn ensure_not_running(&self, id: &str) -> ApiResult<()> {
@@ -1551,6 +1730,25 @@ struct LaunchSpec {
     working_directory: PathBuf,
     environment: Vec<(String, String)>,
     secret_values: Vec<String>,
+}
+
+/// Parse a clipboard/JSON import payload with size and version limits.
+pub fn parse_import_payload(json: &str) -> ApiResult<ManagedServiceBundle> {
+    if json.len() > IMPORT_PAYLOAD_LIMIT {
+        return Err(ApiError::validation(
+            "The import payload is larger than 1 MB.",
+        ));
+    }
+    let bundle: ManagedServiceBundle = serde_json::from_str(json).map_err(|error| {
+        ApiError::validation(format!("This is not a LocalDock export: {error}"))
+    })?;
+    if bundle.version != 1 {
+        return Err(ApiError::validation(format!(
+            "Unsupported export version {}. This build understands version 1.",
+            bundle.version
+        )));
+    }
+    Ok(bundle)
 }
 
 /// Exponential backoff for automatic restarts: 1, 2, 4, 8, 16, then 30 seconds.
@@ -1796,5 +1994,198 @@ mod tests {
         .unwrap();
         assert!(!result.is_empty());
         assert!(Path::new(&result).is_dir());
+    }
+
+    #[test]
+    fn import_payload_enforces_size_and_version() {
+        assert!(parse_import_payload("not json").is_err());
+        let oversized = "x".repeat(IMPORT_PAYLOAD_LIMIT + 1);
+        let error = parse_import_payload(&oversized).unwrap_err();
+        assert!(error.message.contains("larger than 1 MB"));
+        let future = r#"{"version":2,"exportedAt":"2026-01-01T00:00:00Z","services":[]}"#;
+        let error = parse_import_payload(future).unwrap_err();
+        assert!(error.message.contains("Unsupported export version 2"));
+        let empty = r#"{"version":1,"exportedAt":"2026-01-01T00:00:00Z","services":[]}"#;
+        assert!(parse_import_payload(empty).unwrap().services.is_empty());
+    }
+
+    #[test]
+    fn export_bundle_never_serializes_secret_values() {
+        let bundle = ManagedServiceBundle {
+            version: 1,
+            exported_at: "2026-01-01T00:00:00Z".into(),
+            services: vec![definition_with_secrets()],
+        };
+        let json = serde_json::to_string(&bundle).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let first = &parsed["services"][0]["environment"][0];
+        assert_eq!(first["key"], "API_KEY");
+        assert_eq!(first["isSecret"].as_bool(), Some(true));
+        assert!(first["value"].is_null());
+        assert!(parse_import_payload(&json).is_ok());
+    }
+
+    struct TestHost {
+        dir: tempfile::TempDir,
+        logs: Mutex<Vec<ManagedLogEvent>>,
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                logs: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ManagedHost for TestHost {
+        fn emit_updated(&self, _services: Vec<ManagedService>) {}
+
+        fn emit_log(&self, event: ManagedLogEvent) {
+            if let Ok(mut logs) = self.logs.lock() {
+                logs.push(event);
+            }
+        }
+
+        fn notify(&self, _title: &str, _body: &str) {}
+
+        fn log_dir(&self) -> Option<PathBuf> {
+            Some(self.dir.path().join("managed"))
+        }
+    }
+
+    fn test_manager() -> (Arc<TestHost>, Arc<ManagedManager>) {
+        let host = Arc::new(TestHost::new());
+        let store = Arc::new(
+            Store::open(&host.dir.path().join("test.sqlite3")).expect("store should open"),
+        );
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let manager = ManagedManager::new(host.clone(), store, settings);
+        (host, manager)
+    }
+
+    fn find_node() -> Option<PathBuf> {
+        let path = std::env::var_os("PATH")?;
+        let exe = if cfg!(windows) { "node.exe" } else { "node" };
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(exe))
+            .find(|candidate| candidate.is_file())
+    }
+
+    fn fixture_script() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join("managed_server.cjs")
+    }
+
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn fixture_input(node: &Path, port: u16) -> ManagedServiceInput {
+        ManagedServiceInput {
+            name: "fixture".into(),
+            project_directory: None,
+            executable: node.to_string_lossy().to_string(),
+            arguments: vec![fixture_script().to_string_lossy().to_string()],
+            environment: vec![EnvVarInput {
+                key: "PORT".into(),
+                value: Some(port.to_string()),
+                is_secret: false,
+            }],
+            working_directory: None,
+            expected_port: Some(port),
+            health_check_url: Some(format!("http://127.0.0.1:{port}/api/health")),
+            startup_dependencies: vec![],
+            startup_timeout_secs: 20,
+            shutdown_strategy: ShutdownStrategy::Taskkill,
+            auto_start: false,
+            group: None,
+            restart_policy: RestartPolicy::Never,
+            max_restart_attempts: 0,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn managed_service_starts_serves_health_and_persists_logs() {
+        let Some(node) = find_node() else {
+            eprintln!("skipping: node is not on PATH");
+            return;
+        };
+        assert!(fixture_script().is_file(), "managed fixture is missing");
+        let (host, manager) = test_manager();
+        let port = free_port();
+        let created = manager
+            .create(fixture_input(&node, port))
+            .expect("service should be created");
+        let id = created.definition.id.clone();
+
+        let started = manager.start(&id).await.expect("service should start");
+        assert_eq!(started.runtime.state, ManagedState::Running);
+        assert_eq!(started.runtime.health.status, HealthStatus::Healthy);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut exported = String::new();
+        loop {
+            exported = manager.export_logs(&id, 200).expect("logs should export");
+            if exported.contains("managed fixture listening") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "fixture never logged: {exported}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let captured = host
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.entry.text.contains("managed fixture"));
+        assert!(captured);
+
+        let stopped = manager.stop(&id, true, true).await.expect("force stop");
+        assert_eq!(stopped.runtime.state, ManagedState::Stopped);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failing_service_restarts_until_the_budget_is_spent() {
+        let Some(node) = find_node() else {
+            eprintln!("skipping: node is not on PATH");
+            return;
+        };
+        let (_host, manager) = test_manager();
+        let mut input = fixture_input(&node, 0);
+        input.name = "crashy".into();
+        input.arguments = vec!["-e".into(), "process.exit(3)".into()];
+        input.environment = vec![];
+        input.expected_port = None;
+        input.health_check_url = None;
+        input.startup_timeout_secs = 5;
+        input.shutdown_strategy = ShutdownStrategy::None;
+        input.restart_policy = RestartPolicy::OnFailure;
+        input.max_restart_attempts = 1;
+        let created = manager.create(input).expect("service should be created");
+        let id = created.definition.id.clone();
+        let _ = manager.start(&id).await;
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            let logs = manager.export_logs(&id, 2000).unwrap_or_default();
+            if logs.matches("Started 'crashy'").count() >= 2 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected one restart: {logs}");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let logs = manager.export_logs(&id, 2000).unwrap_or_default();
+        assert_eq!(logs.matches("Started 'crashy'").count(), 2);
+        let runtime = manager.get(&id).unwrap().runtime;
+        assert_eq!(runtime.restart_attempts, 1);
+        assert_eq!(runtime.state, ManagedState::Failed);
+        assert_eq!(runtime.exit_code, Some(3));
     }
 }
