@@ -930,4 +930,44 @@ mod tests {
         let result = classify(input(Some(&process), &probe));
         assert!(result.warnings.iter().any(|w| w.contains("denied")));
     }
+
+    #[test]
+    fn references_fastapi_from_command_line_and_json_body() {
+        let process = process("python.exe", "python -m uvicorn main:app --port 8000");
+        let mut probe = http(200, r#"{"title":"FastAPI","version":"0.1.0"}"#);
+        probe.content_type = Some("application/json".into());
+        let result = classify(ClassifyInput {
+            port: 8000,
+            ..input(Some(&process), &probe)
+        });
+        assert_eq!(result.framework, Some(Framework::FastApi));
+        assert_eq!(result.kind, ServiceKind::HttpApi);
+    }
+
+    #[test]
+    fn references_grafana_from_page_title() {
+        let probe = http(
+            200,
+            "<html><head><title>Grafana</title></head><body>Loading</body></html>",
+        );
+        let result = classify(input(None, &probe));
+        assert_eq!(result.framework, Some(Framework::Grafana));
+        assert_eq!(result.kind, ServiceKind::WebDashboard);
+    }
+
+    #[test]
+    fn references_nginx_from_process_name() {
+        let process = process("nginx.exe", "nginx.exe -g daemon off;");
+        let probe = ProbeOutcome {
+            probed: true,
+            is_http: false,
+            error: Some("connection reset".into()),
+            ..ProbeOutcome::default()
+        };
+        let result = classify(ClassifyInput {
+            port: 8080,
+            ..input(Some(&process), &probe)
+        });
+        assert_eq!(result.framework, Some(Framework::Nginx));
+    }
 }
