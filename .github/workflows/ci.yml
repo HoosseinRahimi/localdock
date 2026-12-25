@@ -15,7 +15,7 @@ jobs:
     name: Frontend typecheck, tests and bundle
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The pnpm version comes from the "packageManager" field in package.json;
       # setting it here too makes pnpm/action-setup fail with a mismatch error.
@@ -42,7 +42,7 @@ jobs:
     name: Rust formatting
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -56,7 +56,7 @@ jobs:
     name: Rust lints and unit tests
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: pnpm/action-setup@v4
 
