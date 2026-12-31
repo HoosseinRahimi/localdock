@@ -39,7 +39,7 @@ export function SettingsPage() {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<Settings | null>(null);
   const [clearMetadataOpen, setClearMetadataOpen] = useState(false);
-  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
 
   useEffect(() => {
     if (settings) setDraft(settings);
@@ -78,7 +78,7 @@ export function SettingsPage() {
   const checkUpdate = useMutation({
     mutationFn: api.checkForUpdates,
     onSuccess: (result) => {
-      setUpdate(result);
+      setUpdateInfo(result);
       if (result.newer && result.latestVersion) {
         toast({
           title: `Version ${result.latestVersion} is available`,
@@ -434,22 +434,24 @@ export function SettingsPage() {
             <div className="flex flex-wrap items-center gap-2 rounded-md border border-border/60 bg-background/30 px-2.5 py-2">
               <div className="min-w-0 flex-1">
                 <div className="text-[11px] font-medium">
-                  {update
-                    ? update.newer
-                      ? `Version ${update.latestVersion} is available`
-                      : (update.detail ?? "You are running the latest published release.")
+                  {updateInfo
+                    ? updateInfo.newer
+                      ? `Version ${updateInfo.latestVersion} is available`
+                      : (updateInfo.detail ?? "You are running the latest published release.")
                     : "Update check"}
                 </div>
                 <div className="text-[9.5px] leading-relaxed text-muted-foreground">
-                  {update?.checkedAt ? `Checked ${formatDateTime(update.checkedAt)}. ` : ""}
+                  {updateInfo?.checkedAt
+                    ? `Checked ${formatDateTime(updateInfo.checkedAt)}. `
+                    : ""}
                   LocalDock only reads the release feed; installers stay a manual download.
                 </div>
               </div>
-              {update?.newer && update.url ? (
+              {updateInfo?.newer && updateInfo.url ? (
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() => void openExternalUrl(update.url as string)}
+                  onClick={() => void openExternalUrl(updateInfo.url as string)}
                 >
                   <ArrowUpRight className="h-3 w-3" /> Release page
                 </Button>

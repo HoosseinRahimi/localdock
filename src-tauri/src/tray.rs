@@ -70,10 +70,7 @@ fn groups_state() -> &'static Mutex<Vec<GroupSummary>> {
 /// The group a menu id refers to, from the snapshot taken when the menu was built.
 fn group_for_menu_id(id: &str, prefix: &str) -> Option<(String, Vec<GroupSummary>)> {
     let hash = id.strip_prefix(prefix)?;
-    let groups = groups_state()
-        .lock()
-        .map(|groups| groups.clone())
-        .ok()?;
+    let groups = groups_state().lock().map(|groups| groups.clone()).ok()?;
     let name = groups
         .iter()
         .find(|group| stable_hash(&group.name.to_ascii_lowercase()) == hash)

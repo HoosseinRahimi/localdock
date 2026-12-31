@@ -73,7 +73,10 @@ fn collect_descendants(universe: &ProcessUniverse, root: u32) -> Vec<ProcessInfo
     let mut seen: HashSet<u32> = HashSet::from([root]);
     let mut queue = vec![root];
     while let Some(current) = queue.pop() {
-        let mut children = children_by_parent.get(&current).cloned().unwrap_or_default();
+        let mut children = children_by_parent
+            .get(&current)
+            .cloned()
+            .unwrap_or_default();
         if let Some(recorded) = universe.by_pid.get(&current) {
             for pid in &recorded.child_pids {
                 if !children.contains(pid) {

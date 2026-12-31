@@ -471,11 +471,7 @@ mod tests {
         assert!(store.all_metadata().unwrap().is_empty());
     }
 
-    fn sample(
-        at: i64,
-        status: crate::models::HealthStatus,
-        latency: Option<u64>,
-    ) -> HealthSample {
+    fn sample(at: i64, status: crate::models::HealthStatus, latency: Option<u64>) -> HealthSample {
         HealthSample {
             at,
             status,
