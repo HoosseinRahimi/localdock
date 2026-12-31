@@ -6,6 +6,8 @@ import {
   Globe2,
   Copy,
   Loader2,
+  Minus,
+  Plus,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -42,6 +44,16 @@ export function DashboardHost() {
   const [address, setAddress] = useState(activeTab?.url ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [zoom, setZoom] = useState(1);
+
+  // Each child webview keeps its own zoom; normalize on tab switch so the
+  // toolbar percentage and the rendered page always agree.
+  useEffect(() => {
+    setZoom(1);
+    if (activeTabId) {
+      void api.setDashboardZoom(activeTabId, 1).catch(() => undefined);
+    }
+  }, [activeTabId]);
 
   const hide = useCallback((label: string | null) => {
     if (!label) return;
@@ -206,6 +218,18 @@ export function DashboardHost() {
     }
   };
 
+  const changeZoom = async (delta: number) => {
+    if (!activeTab) return;
+    const next = Math.min(3, Math.max(0.5, Math.round((zoom + delta) * 10) / 10));
+    if (next === zoom) return;
+    try {
+      await api.setDashboardZoom(activeTab.label, next);
+      setZoom(next);
+    } catch (zoomError) {
+      toast({ title: "Zoom failed", description: errorMessage(zoomError), tone: "error" });
+    }
+  };
+
   const close = async (id: string) => {
     const tab = tabs.find((entry) => entry.id === id);
     if (tab) {
@@ -307,6 +331,25 @@ export function DashboardHost() {
           onClick={() => void reload()}
         >
           <RefreshCw className={cn("h-3.5 w-3.5", busy && "animate-spin")} />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Zoom out"
+          onClick={() => void changeZoom(-0.1)}
+        >
+          <Minus className="h-3.5 w-3.5" />
+        </Button>
+        <span className="w-9 shrink-0 text-center font-mono text-[9.5px] text-muted-foreground">
+          {Math.round(zoom * 100)}%
+        </span>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Zoom in"
+          onClick={() => void changeZoom(0.1)}
+        >
+          <Plus className="h-3.5 w-3.5" />
         </Button>
         <form
           className="min-w-0 flex-1"

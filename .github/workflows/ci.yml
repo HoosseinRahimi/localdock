@@ -81,7 +81,7 @@ jobs:
           workspaces: src-tauri
 
       - name: Rust lints
-        run: cargo clippy --all-targets --message-format=short
+        run: cargo clippy --all-targets -- -D warnings
         working-directory: src-tauri
 
       - name: Rust unit tests
