@@ -32,6 +32,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ManagedEditorDialog } from "@/components/managed/managed-editor-dialog";
+import { RenameGroupDialog } from "@/components/managed/rename-group-dialog";
 import { TransferDialog } from "@/components/managed/transfer-dialog";
 import { useManagedServices } from "@/hooks/use-data";
 import { api, errorMessage } from "@/lib/ipc";
@@ -69,6 +70,7 @@ export function ManagedPage() {
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [groupPending, setGroupPending] = useState<string | null>(null);
   const [transferMode, setTransferMode] = useState<"export" | "import" | null>(null);
+  const [renameTarget, setRenameTarget] = useState<string | null>(null);
   const [forceCandidate, setForceCandidate] = useState<ManagedService | null>(null);
   const [deleteCandidate, setDeleteCandidate] = useState<ManagedService | null>(null);
 
@@ -333,6 +335,15 @@ export function ManagedPage() {
                         >
                           <Pause className="h-3 w-3" /> Stop group
                         </Button>
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label={`Rename or remove group ${group}`}
+                          title="Rename or remove group"
+                          onClick={() => setRenameTarget(group)}
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </Button>
                       </div>
                     ) : null}
                   </div>
@@ -383,6 +394,15 @@ export function ManagedPage() {
           if (!open) setTransferMode(null);
         }}
         onImported={refresh}
+      />
+
+      <RenameGroupDialog
+        group={renameTarget}
+        open={renameTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setRenameTarget(null);
+        }}
+        onRenamed={refresh}
       />
 
       <ConfirmDialog
