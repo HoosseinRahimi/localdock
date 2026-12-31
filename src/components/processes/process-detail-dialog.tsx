@@ -49,6 +49,7 @@ export function ProcessDetailDialog({
         isCritical: process.isCritical,
         access: process.access,
         serviceName: process.name,
+        childCount: details?.children.length ?? 0,
       }
     : null;
 

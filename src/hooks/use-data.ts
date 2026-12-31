@@ -28,6 +28,15 @@ export function useProviders() {
   });
 }
 
+export function useHealthHistory(fingerprint: string | null, hours: number) {
+  return useQuery({
+    queryKey: queryKeys.healthHistory(fingerprint ?? "", hours),
+    queryFn: () => api.healthHistory(fingerprint as string, hours),
+    enabled: fingerprint != null,
+    refetchInterval: 30_000,
+  });
+}
+
 export function useManagedServices() {
   return useQuery({
     queryKey: queryKeys.managed,

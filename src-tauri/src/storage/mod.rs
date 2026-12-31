@@ -4,8 +4,13 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::{ApiError, ApiResult};
-use crate::models::{ManagedServiceDefinition, ServiceMetadata, Settings};
+use crate::models::{HealthSample, ManagedServiceDefinition, ServiceMetadata, Settings};
 use crate::util::now_unix;
+
+/// How long persisted health samples survive. The UI charts at most 24 hours,
+/// so 48 hours leaves room for a full window plus clock skew.
+pub const HEALTH_RETENTION_HOURS: u32 = 48;
+pub const HEALTH_RETENTION_SECS: i64 = HEALTH_RETENTION_HOURS as i64 * 3600;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -58,6 +63,15 @@ impl Store {
                 custom_label TEXT,
                 updated_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS service_health_history (
+                fingerprint TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                latency_ms INTEGER,
+                cpu_percent REAL NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_health_fingerprint_at
+                ON service_health_history (fingerprint, at);
             CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INTEGER PRIMARY KEY,
                 applied_at INTEGER NOT NULL
@@ -66,6 +80,10 @@ impl Store {
         )?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (1, ?1)",
+            params![now_unix()],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (2, ?1)",
             params![now_unix()],
         )?;
         let has_settings: bool = conn
@@ -231,6 +249,82 @@ impl Store {
         conn.execute("DELETE FROM service_metadata", [])?;
         Ok(())
     }
+
+    /// Append health samples collected by one discovery scan. Callers batch the
+    /// whole scan into a single call to keep the write rate bounded.
+    pub fn append_health_samples(&self, samples: &[(String, HealthSample)]) -> ApiResult<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::internal("Database lock poisoned"))?;
+        let mut stmt = conn.prepare(
+            "INSERT INTO service_health_history(fingerprint, at, status, latency_ms, cpu_percent)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (fingerprint, sample) in samples {
+            stmt.execute(params![
+                fingerprint,
+                sample.at,
+                sample.status.as_str(),
+                sample.latency_ms.map(|latency| latency as i64),
+                sample.cpu_percent as f64
+            ])?;
+        }
+        Ok(())
+    }
+
+    /// Samples for one fingerprint within the window, oldest first. Returns the
+    /// newest `limit` points and whether older points were dropped.
+    pub fn health_history(
+        &self,
+        fingerprint: &str,
+        since: i64,
+        limit: usize,
+    ) -> ApiResult<(Vec<HealthSample>, bool)> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::internal("Database lock poisoned"))?;
+        let limit = limit.max(1);
+        let mut stmt = conn.prepare(
+            "SELECT at, status, latency_ms, cpu_percent FROM service_health_history
+             WHERE fingerprint = ?1 AND at >= ?2
+             ORDER BY at DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![fingerprint, since, (limit + 1) as i64], |row| {
+            let status: String = row.get(1)?;
+            Ok(HealthSample {
+                at: row.get(0)?,
+                status: crate::models::HealthStatus::parse(&status),
+                latency_ms: row.get::<_, Option<i64>>(2)?.map(|value| value as u64),
+                cpu_percent: row.get::<_, f64>(3)? as f32,
+            })
+        })?;
+        let mut points = Vec::new();
+        for row in rows {
+            points.push(row?);
+        }
+        let truncated = points.len() > limit;
+        points.truncate(limit);
+        points.reverse();
+        Ok((points, truncated))
+    }
+
+    pub fn prune_health_history(&self, older_than: i64) -> ApiResult<usize> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| ApiError::internal("Database lock poisoned"))?;
+        let removed = conn.execute(
+            "DELETE FROM service_health_history WHERE at < ?1",
+            params![older_than],
+        )?;
+        Ok(removed)
+    }
 }
 
 /// Secret values live in Windows Credential Manager, keyed by managed service and
@@ -375,5 +469,77 @@ mod tests {
             })
             .unwrap();
         assert!(store.all_metadata().unwrap().is_empty());
+    }
+
+    fn sample(
+        at: i64,
+        status: crate::models::HealthStatus,
+        latency: Option<u64>,
+    ) -> HealthSample {
+        HealthSample {
+            at,
+            status,
+            latency_ms: latency,
+            cpu_percent: 1.5,
+        }
+    }
+
+    #[test]
+    fn health_samples_roundtrip_newest_last() {
+        use crate::models::HealthStatus;
+        let (_dir, store) = temp_store();
+        store
+            .append_health_samples(&[
+                ("fp".into(), sample(100, HealthStatus::Healthy, Some(12))),
+                ("fp".into(), sample(200, HealthStatus::Unhealthy, None)),
+                ("other".into(), sample(300, HealthStatus::Healthy, Some(40))),
+            ])
+            .unwrap();
+        let (points, truncated) = store.health_history("fp", 0, 10).unwrap();
+        assert!(!truncated);
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].at, 100);
+        assert_eq!(points[1].status, HealthStatus::Unhealthy);
+        assert_eq!(points[0].latency_ms, Some(12));
+        // A fingerprint filter must not leak another service's samples.
+        assert_eq!(store.health_history("other", 0, 10).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn health_history_applies_window_and_limit() {
+        use crate::models::HealthStatus;
+        let (_dir, store) = temp_store();
+        let batch: Vec<(String, HealthSample)> = (1..=5)
+            .map(|step| {
+                (
+                    "fp".to_string(),
+                    sample(step * 100, HealthStatus::Healthy, Some(step as u64)),
+                )
+            })
+            .collect();
+        store.append_health_samples(&batch).unwrap();
+        let (points, truncated) = store.health_history("fp", 250, 2).unwrap();
+        assert!(truncated);
+        assert_eq!(points.len(), 2);
+        // The newest samples survive the limit.
+        assert_eq!(points[1].at, 500);
+        assert_eq!(points[0].at, 400);
+    }
+
+    #[test]
+    fn pruning_drops_only_samples_older_than_the_retention_line() {
+        use crate::models::HealthStatus;
+        let (_dir, store) = temp_store();
+        store
+            .append_health_samples(&[
+                ("fp".into(), sample(1, HealthStatus::Healthy, None)),
+                ("fp".into(), sample(10, HealthStatus::Healthy, None)),
+                ("fp".into(), sample(20, HealthStatus::Healthy, None)),
+            ])
+            .unwrap();
+        assert_eq!(store.prune_health_history(10).unwrap(), 1);
+        let (points, _) = store.health_history("fp", 0, 10).unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].at, 20);
     }
 }

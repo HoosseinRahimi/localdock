@@ -21,23 +21,29 @@ cloud sync, no shell execution, no elevation requests.
 - **Isolated dashboard tabs** hosted in child WebView2 surfaces that receive **no Tauri
   capabilities**. Remote dashboards cannot call LocalDock commands.
 - **Safe process control** with explicit confirmation. Critical Windows processes are protected;
-  force termination requires acknowledgement and the exact process name.
+  force termination requires acknowledgement and the exact process name. An optional tree mode
+  terminates the children a process spawned, and is refused outright if any descendant is protected
+  or cannot be inspected.
 - **Managed services** — register executables (with arguments, environment, working directory,
   health URL, startup dependencies, group, and restart policy) and start/stop/restart them with
   captured logs. Unexpected exits restart with exponential backoff up to a per-service budget.
-- **Groups and transfer** — label registrations with a group to start/stop them together, and move
-  definitions between machines as JSON in a dialog (secret values never leave the machine).
+- **Groups and transfer** — label registrations with a group to start/stop them together from the
+  managed page, the command palette, or the tray icon, and move definitions between machines as
+  JSON in a dialog (secret values never leave the machine).
 - **Health history** — every service keeps a small in-memory ring buffer of probe latency and CPU,
-  drawn as a sparkline in the service card and detail dialog.
+  drawn as a sparkline in the service card, plus a downsampled copy in SQLite so the detail dialog
+  can chart 1, 6, or 24 hours across application restarts (retained for 48 hours).
 - **Secrets in Windows Credential Manager** via `keyring`; values are never returned to the UI or
   logs, and log output is redacted.
 - **Optional providers** for Docker Desktop and WSL2. Both degrade gracefully and never block
   native discovery. TCP and UDP bindings are enumerated; only TCP endpoints are probed over HTTP.
-- **Desktop integration**: tray icon, close-to-tray, native notifications, single-instance
-  enforcement, window-state persistence.
+- **Desktop integration**: tray icon with per-group start/stop actions, close-to-tray, native
+  notifications, single-instance enforcement, window-state persistence.
 - **State-change notifications** when a service turns unhealthy or starts listening beyond loopback.
-- **Persistent local state** in SQLite, including settings, managed definitions, favorites, and
-  custom labels.
+- **Update check** against the project's GitHub releases: startup notification plus an on-demand
+  check in Settings. Nothing is downloaded or installed by LocalDock itself.
+- **Persistent local state** in SQLite, including settings, managed definitions, favorites,
+  custom labels, and health history.
 
 ## Requirements
 
@@ -109,6 +115,8 @@ $env:CARGO_TARGET_DIR = 'D:\localdock-target'
 5. `classify` combines process, command-line, path, HTTP, and port evidence into a service kind,
    framework, and confidence score.
 6. The snapshot is cached, emitted to the UI, and persisted metadata (favorites/labels) is applied.
+7. Health samples are downsampled (one every 20 seconds per service) and written to SQLite in one
+   batch per scan; entries older than 48 hours are pruned hourly.
 
 The pipeline is event-driven between scans and falls back to polling in the frontend, so a dropped
 native event cannot leave the UI permanently stale.
@@ -167,8 +175,10 @@ src-tauri/src/
   services/              Managed services, log capture, dependencies, secrets
   dashboards.rs          Child WebView2 session manager and URL policy
   providers/             Docker and WSL2 providers
-  storage/               SQLite persistence
+  storage/               SQLite persistence, including health history
   security.rs            URL policy, validation, capability boundaries
+  tray.rs                Tray icon, global actions and per-group start/stop
+  updates.rs             Update check against the GitHub releases feed
   winapi.rs              Windows IP Helper API bindings
 docs/                    Architecture, development, and verification notes
 ```

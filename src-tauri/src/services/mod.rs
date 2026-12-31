@@ -51,6 +51,13 @@ impl TauriManagedHost {
 
 impl ManagedHost for TauriManagedHost {
     fn emit_updated(&self, services: Vec<ManagedService>) {
+        // The tray lists Start/Stop actions per group, so it has to follow every
+        // change of the managed set. Menu construction must happen on the main thread.
+        let app = self.app.clone();
+        let for_menu = services.clone();
+        let _ = self
+            .app
+            .run_on_main_thread(move || crate::tray::refresh(&app, &for_menu));
         let _ = self.app.emit(EVENT_MANAGED_UPDATED, services);
     }
 

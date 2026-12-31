@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowUpRight,
   Check,
   Database,
   FolderOpen,
@@ -9,6 +10,7 @@ import {
   Info,
   Lock,
   Monitor,
+  RefreshCw,
   Save,
   Settings2,
   ShieldCheck,
@@ -22,12 +24,13 @@ import { Input, Select, Textarea } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { useAppInfo, useProviders, useSettings } from "@/hooks/use-data";
+import { openExternalUrl } from "@/hooks/use-service-actions";
 import { api, errorMessage } from "@/lib/ipc";
 import { queryKeys } from "@/lib/query-client";
-import { copiesText, privacyNote } from "@/lib/format";
+import { copiesText, formatDateTime, privacyNote } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { toast } from "@/stores/toast-store";
-import type { OriginPolicy, Settings, Theme } from "@/lib/types";
+import type { OriginPolicy, Settings, Theme, UpdateInfo } from "@/lib/types";
 
 export function SettingsPage() {
   const { data: settings, isLoading } = useSettings();
@@ -36,6 +39,7 @@ export function SettingsPage() {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<Settings | null>(null);
   const [clearMetadataOpen, setClearMetadataOpen] = useState(false);
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
 
   useEffect(() => {
     if (settings) setDraft(settings);
@@ -69,6 +73,28 @@ export function SettingsPage() {
     },
     onError: (error) =>
       toast({ title: "Clear failed", description: errorMessage(error), tone: "error" }),
+  });
+
+  const checkUpdate = useMutation({
+    mutationFn: api.checkForUpdates,
+    onSuccess: (result) => {
+      setUpdate(result);
+      if (result.newer && result.latestVersion) {
+        toast({
+          title: `Version ${result.latestVersion} is available`,
+          description: "Nothing is installed automatically; the release page has the installers.",
+          tone: "success",
+        });
+      } else {
+        toast({
+          title: "LocalDock is up to date",
+          description: result.detail ?? `Current version ${result.currentVersion}.`,
+          tone: "success",
+        });
+      }
+    },
+    onError: (error) =>
+      toast({ title: "Update check failed", description: errorMessage(error), tone: "error" }),
   });
 
   const copy = (value: string) => {
@@ -265,6 +291,12 @@ export function SettingsPage() {
                 checked={draft.confirmForceStop}
                 onChange={(checked) => update({ confirmForceStop: checked })}
               />
+              <Toggle
+                label="Check for updates on launch"
+                description="One request to the GitHub releases API at startup. Nothing is downloaded or installed."
+                checked={draft.checkForUpdates}
+                onChange={(checked) => update({ checkForUpdates: checked })}
+              />
             </div>
           </SettingsSection>
 
@@ -398,6 +430,39 @@ export function SettingsPage() {
               <InfoTile label="Version" value={appInfo?.version ?? "0.1.0"} />
               <InfoTile label="Build" value={appInfo?.buildProfile ?? "release"} />
               <InfoTile label="Platform" value={`${appInfo?.platform ?? "windows"} ${appInfo?.arch ?? "x86_64"}`} />
+            </div>
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-border/60 bg-background/30 px-2.5 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="text-[11px] font-medium">
+                  {update
+                    ? update.newer
+                      ? `Version ${update.latestVersion} is available`
+                      : (update.detail ?? "You are running the latest published release.")
+                    : "Update check"}
+                </div>
+                <div className="text-[9.5px] leading-relaxed text-muted-foreground">
+                  {update?.checkedAt ? `Checked ${formatDateTime(update.checkedAt)}. ` : ""}
+                  LocalDock only reads the release feed; installers stay a manual download.
+                </div>
+              </div>
+              {update?.newer && update.url ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void openExternalUrl(update.url as string)}
+                >
+                  <ArrowUpRight className="h-3 w-3" /> Release page
+                </Button>
+              ) : null}
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={checkUpdate.isPending}
+                onClick={() => checkUpdate.mutate()}
+              >
+                <RefreshCw className={cn("h-3 w-3", checkUpdate.isPending && "animate-spin")} />
+                {checkUpdate.isPending ? "Checking…" : "Check now"}
+              </Button>
             </div>
             <div className="flex flex-wrap gap-1.5">
               {(providers ?? []).map((provider) => (

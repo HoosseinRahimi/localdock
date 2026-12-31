@@ -28,6 +28,8 @@ export const queryKeys = {
   processes: ["processes"] as const,
   processDetails: (pid: number) => ["process-details", pid] as const,
   settings: ["settings"] as const,
+  healthHistory: (fingerprint: string, hours: number) =>
+    ["health-history", fingerprint, hours] as const,
   managed: ["managed"] as const,
   managedLogs: (id: string) => ["managed-logs", id] as const,
   allManagedLogs: ["managed-logs", "all"] as const,

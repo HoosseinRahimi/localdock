@@ -24,7 +24,12 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ServiceKindIcon, ConfidenceBar, Sparkline } from "@/components/services/service-visuals";
+import {
+  ConfidenceBar,
+  HistoryTimeline,
+  ServiceKindIcon,
+  Sparkline,
+} from "@/components/services/service-visuals";
 import {
   StopProcessDialog,
   processTargetFromService,
@@ -50,7 +55,7 @@ import {
   useOpenDashboard,
   useToggleFavorite,
 } from "@/hooks/use-service-actions";
-import { useProcessDetails } from "@/hooks/use-data";
+import { useHealthHistory, useProcessDetails } from "@/hooks/use-data";
 import { useUiStore } from "@/stores/ui-store";
 import type { DiscoveredService, EvidenceKind } from "@/lib/types";
 
@@ -77,6 +82,11 @@ export function ServiceDetailDialog({
 }) {
   const detailId = useUiStore((state) => state.serviceDetailId);
   const { data: processDetails } = useProcessDetails(open && detailId ? (service?.pid ?? null) : null);
+  const [historyHours, setHistoryHours] = useState(24);
+  const { data: healthHistory } = useHealthHistory(
+    open ? (service?.fingerprint ?? null) : null,
+    historyHours,
+  );
   const [stopMode, setStopMode] = useState<"graceful" | "force">("graceful");
   const [stopOpen, setStopOpen] = useState(false);
   const [stopTarget, setStopTarget] = useState<StopTarget | null>(null);
@@ -478,6 +488,34 @@ export function ServiceDetailDialog({
                     {service.health.detail}
                   </p>
                 ) : null}
+              </div>
+
+              <div className="rounded-lg border border-border/70 bg-background/30 p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[9px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    History
+                  </span>
+                  <div className="flex gap-1">
+                    {[1, 6, 24].map((hours) => (
+                      <button
+                        key={hours}
+                        type="button"
+                        onClick={() => setHistoryHours(hours)}
+                        className={cn(
+                          "rounded px-1.5 py-0.5 text-[9px] transition-colors",
+                          historyHours === hours
+                            ? "bg-primary/15 text-primary"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {hours}h
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="mt-2">
+                  <HistoryTimeline points={healthHistory?.points ?? []} hours={historyHours} />
+                </div>
               </div>
 
               <div className="rounded-lg border border-border/70 bg-background/30 p-3">

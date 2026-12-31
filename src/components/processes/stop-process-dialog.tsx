@@ -24,6 +24,8 @@ export interface StopTarget {
   isCritical: boolean;
   access: "full" | "limited" | "denied";
   serviceName?: string;
+  /** Known number of direct children, used to describe the tree option. */
+  childCount?: number;
 }
 
 export function StopProcessDialog({
@@ -41,12 +43,14 @@ export function StopProcessDialog({
 }) {
   const [acknowledged, setAcknowledged] = useState(false);
   const [typedName, setTypedName] = useState("");
+  const [includeChildren, setIncludeChildren] = useState(false);
   const queryClient = useQueryClient();
 
   useEffect(() => {
     if (open) {
       setAcknowledged(false);
       setTypedName("");
+      setIncludeChildren(false);
     }
   }, [open, target?.pid, mode]);
 
@@ -58,6 +62,7 @@ export function StopProcessDialog({
           pid: target.pid,
           expectedName: target.processName,
           expectedStartTime: target.startTime,
+          includeChildren,
           confirm: true,
         });
       }
@@ -167,6 +172,22 @@ export function StopProcessDialog({
             </label>
             {mode === "force" ? (
               <div className="space-y-1.5">
+                <label className="flex cursor-pointer items-start gap-2 text-[11px] leading-relaxed text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={includeChildren}
+                    onChange={(event) => setIncludeChildren(event.target.checked)}
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[hsl(var(--primary))]"
+                  />
+                  <span>
+                    Also stop{" "}
+                    {target.childCount
+                      ? `${target.childCount} child process${target.childCount === 1 ? "" : "es"}`
+                      : "every child process"}{" "}
+                    it started. LocalDock refuses the whole request if any child is protected or
+                    cannot be inspected.
+                  </span>
+                </label>
                 <label htmlFor="confirm-process-name" className="text-[10.5px] text-muted-foreground">
                   Type <span className="mono text-foreground">{target.processName}</span> to confirm
                 </label>

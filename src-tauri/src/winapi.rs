@@ -479,6 +479,32 @@ pub fn force_terminate(pid: u32) -> Result<(), String> {
     }
 }
 
+/// Terminate a process together with every descendant it started.
+///
+/// `taskkill /T` is used instead of walking the tree with the Win32 API: a
+/// by-hand walk races with children that are spawned while the walk runs, so a
+/// newly created grandchild would survive the kill.
+pub fn force_terminate_tree(pid: u32) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let output = std::process::Command::new("taskkill.exe")
+        .arg("/PID")
+        .arg(pid.to_string())
+        .arg("/T")
+        .arg("/F")
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|error| format!("Unable to run taskkill for PID {pid}: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(if stderr.is_empty() {
+        format!("taskkill exited with {} for PID {pid}", output.status)
+    } else {
+        stderr
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

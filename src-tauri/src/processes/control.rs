@@ -1,7 +1,10 @@
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::error::{ApiError, ApiResult};
-use crate::models::{ActionResult, ForceStopRequest, ProcessInfo, StopProcessRequest};
+use crate::models::{
+    ActionResult, ForceStopRequest, ProcessAccess, ProcessInfo, StopProcessRequest,
+};
 use crate::processes::ProcessUniverse;
 
 fn validate_target<'a>(
@@ -51,6 +54,84 @@ fn validate_target<'a>(
         }
     }
     Ok(process)
+}
+
+/// Every process reachable from `root` through its parent link, nearest first.
+/// Only processes still present in the snapshot are returned, so a PID that
+/// vanished cannot be killed by mistake.
+fn collect_descendants(universe: &ProcessUniverse, root: u32) -> Vec<ProcessInfo> {
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for process in &universe.processes {
+        if let Some(parent) = process.parent_pid {
+            children_by_parent
+                .entry(parent)
+                .or_default()
+                .push(process.pid);
+        }
+    }
+    let mut found = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::from([root]);
+    let mut queue = vec![root];
+    while let Some(current) = queue.pop() {
+        let mut children = children_by_parent.get(&current).cloned().unwrap_or_default();
+        if let Some(recorded) = universe.by_pid.get(&current) {
+            for pid in &recorded.child_pids {
+                if !children.contains(pid) {
+                    children.push(*pid);
+                }
+            }
+        }
+        for child in children {
+            if !seen.insert(child) {
+                continue;
+            }
+            if let Some(process) = universe.by_pid.get(&child) {
+                found.push(process.clone());
+                queue.push(child);
+            }
+        }
+    }
+    found
+}
+
+/// Refuse a tree termination before anything dies: protected Windows processes
+/// and processes Windows denies access to must never be caught by a tree kill.
+fn validate_tree(universe: &ProcessUniverse, root: u32) -> ApiResult<Vec<ProcessInfo>> {
+    let descendants = collect_descendants(universe, root);
+    let protected: Vec<&ProcessInfo> = descendants
+        .iter()
+        .filter(|process| process.is_critical)
+        .collect();
+    if !protected.is_empty() {
+        return Err(ApiError::unsafe_operation(format!(
+            "The process tree includes protected Windows process(es) ({}). LocalDock does not terminate them, so nothing was stopped.",
+            describe(&protected)
+        )));
+    }
+    let denied: Vec<&ProcessInfo> = descendants
+        .iter()
+        .filter(|process| process.access == ProcessAccess::Denied)
+        .collect();
+    if !denied.is_empty() {
+        return Err(ApiError::permission(format!(
+            "Windows denied access to child process(es) ({}). LocalDock does not elevate privileges implicitly, so nothing was stopped. Stop the parent without the tree option, or use the app that started them.",
+            describe(&denied)
+        )));
+    }
+    Ok(descendants)
+}
+
+fn describe(processes: &[&ProcessInfo]) -> String {
+    let mut names = processes
+        .iter()
+        .take(3)
+        .map(|process| format!("{} (PID {})", process.name, process.pid))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if processes.len() > 3 {
+        names.push_str(&format!(", … {} more", processes.len() - 3));
+    }
+    names
 }
 
 pub fn graceful_stop(
@@ -112,7 +193,17 @@ pub fn force_stop(
         &request.expected_name,
         request.expected_start_time,
     )?;
-    crate::winapi::force_terminate(process.pid).map_err(|error| {
+    let descendants = if request.include_children {
+        validate_tree(universe, process.pid)?
+    } else {
+        Vec::new()
+    };
+    let termination = if request.include_children {
+        crate::winapi::force_terminate_tree(process.pid)
+    } else {
+        crate::winapi::force_terminate(process.pid)
+    };
+    termination.map_err(|error| {
         ApiError::new(
             "termination_failed",
             format!("Unable to force-stop '{}': {error}", process.name),
@@ -120,10 +211,26 @@ pub fn force_stop(
     })?;
     let exited = crate::winapi::wait_for_exit(process.pid, Duration::from_millis(2500));
     if exited {
-        tracing::warn!(pid = process.pid, name = %process.name, "process force-stopped after explicit user confirmation");
+        tracing::warn!(
+            pid = process.pid,
+            name = %process.name,
+            children = descendants.len(),
+            "process force-stopped after explicit user confirmation"
+        );
+        let message = if descendants.is_empty() {
+            format!("'{}' (PID {}) was terminated.", process.name, process.pid)
+        } else {
+            format!(
+                "'{}' (PID {}) and {} child process{} were terminated.",
+                process.name,
+                process.pid,
+                descendants.len(),
+                if descendants.len() == 1 { "" } else { "es" }
+            )
+        };
         Ok(ActionResult {
             ok: true,
-            message: format!("'{}' (PID {}) was terminated.", process.name, process.pid),
+            message,
             process_exited: Some(true),
         })
     } else {
@@ -191,6 +298,12 @@ mod tests {
             managed_service_id: None,
             child_pids: vec![],
         }
+    }
+
+    fn child(pid: u32, parent: u32, name: &str) -> ProcessInfo {
+        let mut info = process(pid, name, Some(1));
+        info.parent_pid = Some(parent);
+        info
     }
 
     fn universe(processes: Vec<ProcessInfo>) -> ProcessUniverse {
@@ -269,11 +382,61 @@ mod tests {
             pid: 100,
             expected_name: "node.exe".into(),
             expected_start_time: Some(1),
+            include_children: false,
             confirm: false,
         };
         assert_eq!(
             force_stop(&universe, &request).unwrap_err().code,
             "confirmation_required"
         );
+    }
+
+    #[test]
+    fn tree_walk_collects_every_generation() {
+        let universe = universe(vec![
+            process(100, "node.exe", Some(1)),
+            child(101, 100, "cmd.exe"),
+            child(102, 101, "python.exe"),
+            child(103, 100, "node.exe"),
+            // Unrelated branch: must never be collected.
+            process(200, "explorer.exe", Some(1)),
+            child(201, 200, "shell.exe"),
+        ]);
+        let descendants = collect_descendants(&universe, 100);
+        let pids: Vec<u32> = descendants.iter().map(|process| process.pid).collect();
+        assert_eq!(pids.len(), 3);
+        for pid in [101, 102, 103] {
+            assert!(pids.contains(&pid), "PID {pid} should be part of the tree");
+        }
+        assert!(!pids.contains(&200));
+        assert!(!pids.contains(&201));
+    }
+
+    #[test]
+    fn tree_kill_refuses_a_protected_child() {
+        let mut protected = child(101, 100, "services.exe");
+        protected.is_critical = true;
+        let universe = universe(vec![process(100, "node.exe", Some(1)), protected]);
+        let error = validate_tree(&universe, 100).unwrap_err();
+        assert_eq!(error.code, "unsafe_operation_blocked");
+        assert!(error.message.contains("services.exe"));
+    }
+
+    #[test]
+    fn tree_kill_refuses_a_child_windows_denies() {
+        let mut denied = child(101, 100, "other.exe");
+        denied.access = ProcessAccess::Denied;
+        let universe = universe(vec![process(100, "node.exe", Some(1)), denied]);
+        let error = validate_tree(&universe, 100).unwrap_err();
+        assert_eq!(error.code, "permission_denied");
+    }
+
+    #[test]
+    fn leaf_process_has_an_empty_tree() {
+        let universe = universe(vec![
+            process(100, "node.exe", Some(1)),
+            child(101, 100, "cmd.exe"),
+        ]);
+        assert!(collect_descendants(&universe, 101).is_empty());
     }
 }

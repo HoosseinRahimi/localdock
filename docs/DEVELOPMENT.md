@@ -98,10 +98,39 @@ unexpected non-zero exit, and only while `runtime.restart_attempts` is below
 refilled after the service has stayed running for a minute. A manual start, a manual stop, or a
 restart clears the counter through the intentional-stop path.
 
+## Health history
+
+The discovery scan appends one sample per service to an in-memory ring buffer (32 points, used by
+the card sparkline) and queues a downsampled copy for SQLite. `record_health` only persists a sample
+when the service's last write is at least 20 seconds old, so a 6-second scan loop does not flood the
+database. `flush_pending_health` writes the whole batch once per scan and prunes rows older than
+`HEALTH_RETENTION_HOURS` (48) at most once an hour. History is keyed by fingerprint, not service id,
+so it survives a restart of the process that owns the port. `get_health_history` clamps the
+requested window and returns at most 3000 points.
+
+## Tray menu
+
+`tray.rs` owns the tray icon and rebuilds its menu from the managed snapshot. Any change to the
+managed set goes through `ManagedHost::emit_updated`, which hops to the main thread with
+`run_on_main_thread` before calling `tray::refresh` — menu construction is not thread-safe on every
+platform. Group actions are addressed by a stable hash of the group name (not by the raw label) so a
+group name can never collide with a global action id such as `quit`. Start/stop items are disabled
+when the group is fully running or fully stopped.
+
+## Update check
+
+`updates.rs` reads the repository's latest GitHub release and compares tags numerically with the
+running `CARGO_PKG_VERSION`. The repository defaults to `CARGO_PKG_REPOSITORY`; a fork build can
+override it at compile time with `LOCALDOC_RELEASES_REPO=owner/repo`. A bare `owner/repo` works too.
+Anything else (another host, a deeper path, an empty value) disables the check instead of producing
+a wrong request. LocalDock never downloads an installer: a newer release only produces a startup
+notification (when `check_for_updates` is on) and a link on the Settings → About card.
+
 ## Testing philosophy
 
 - Rust unit tests cover parsing, classification, grouping, URL policy, redaction, process guards,
-  storage round-trips, and the listener enumeration path.
+  storage round-trips, health-history retention, release parsing/version comparison, tray group
+  summarisation, and the listener enumeration path.
 - Frontend tests cover formatting/filtering, dashboard tab limits and reconciliation-free store
   transitions, and destructive confirmation gating.
 - Anything requiring a live UI is verified manually; see `docs/VERIFICATION.md` for the exact

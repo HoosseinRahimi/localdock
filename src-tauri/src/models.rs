@@ -183,6 +183,30 @@ pub enum HealthStatus {
     Unknown,
 }
 
+impl HealthStatus {
+    /// Stable token stored in SQLite. Changing it would break persisted history,
+    /// so it intentionally mirrors the serialized form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Unhealthy => "unhealthy",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Unknown rows (including ones written by a future build) degrade to
+    /// `Unknown` instead of failing the whole history query.
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "healthy" => Self::Healthy,
+            "degraded" => Self::Degraded,
+            "unhealthy" => Self::Unhealthy,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthInfo {
@@ -207,8 +231,9 @@ impl Default for HealthInfo {
     }
 }
 
-/// One point of in-memory health history used for sparklines in the UI. It is
-/// never persisted; the ring buffer is rebuilt from live scans.
+/// One point of health history. The most recent samples live in memory for the
+/// sparkline on service cards; a coarser subset is also written to SQLite so the
+/// detail dialog can chart several hours across application restarts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthSample {
@@ -216,6 +241,20 @@ pub struct HealthSample {
     pub status: HealthStatus,
     pub latency_ms: Option<u64>,
     pub cpu_percent: f32,
+}
+
+/// Persisted health window for one service, keyed by fingerprint so the chart
+/// survives a restart or a PID change of the same endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthHistory {
+    pub fingerprint: String,
+    pub hours: u32,
+    pub retention_hours: u32,
+    pub points: Vec<HealthSample>,
+    /// The window holds more samples than the response limit, so only the most
+    /// recent ones are included.
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -579,6 +618,10 @@ fn default_shutdown_strategy() -> ShutdownStrategy {
     ShutdownStrategy::WindowClose
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Theme {
@@ -612,6 +655,10 @@ pub struct Settings {
     pub compact_cards: bool,
     pub auto_start_managed: bool,
     pub confirm_force_stop: bool,
+    /// `default` keeps settings written by an older build loadable: without it a
+    /// missing field would deserialize the whole record to defaults.
+    #[serde(default = "default_true")]
+    pub check_for_updates: bool,
     pub sidebar_width: u32,
     pub dashboard_max_tabs: u8,
 }
@@ -634,6 +681,7 @@ impl Default for Settings {
             compact_cards: false,
             auto_start_managed: false,
             confirm_force_stop: true,
+            check_for_updates: true,
             sidebar_width: 232,
             dashboard_max_tabs: 10,
         }
@@ -762,6 +810,19 @@ pub struct DashboardSession {
     pub url: String,
 }
 
+/// Result of comparing the running build with the latest published release.
+/// LocalDock never downloads or installs an update itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub newer: bool,
+    pub url: Option<String>,
+    pub checked_at: Option<String>,
+    pub detail: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionResult {
@@ -788,6 +849,10 @@ pub struct ForceStopRequest {
     pub expected_name: String,
     #[serde(default)]
     pub expected_start_time: Option<i64>,
+    /// Terminate every descendant the process started as well, instead of only
+    /// the process itself. Every descendant is validated before anything is killed.
+    #[serde(default)]
+    pub include_children: bool,
     pub confirm: bool,
 }
 
@@ -924,5 +989,30 @@ mod tests {
         assert!(!Transport::Udp.is_http_capable());
         assert!(Transport::Tcp.is_http_capable());
         assert!(Transport::Tcp < Transport::Udp);
+    }
+
+    #[test]
+    fn health_status_tokens_are_stable() {
+        for status in [
+            HealthStatus::Healthy,
+            HealthStatus::Degraded,
+            HealthStatus::Unhealthy,
+            HealthStatus::Unknown,
+        ] {
+            assert_eq!(HealthStatus::parse(status.as_str()), status);
+        }
+        // Unknown tokens from a future build must not fail a history read.
+        assert_eq!(HealthStatus::parse("maintenance"), HealthStatus::Unknown);
+    }
+
+    #[test]
+    fn settings_written_before_update_check_still_load() {
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        value
+            .as_object_mut()
+            .expect("settings serialize as an object")
+            .remove("checkForUpdates");
+        let settings: Settings = serde_json::from_value(value).unwrap();
+        assert!(settings.check_for_updates);
     }
 }

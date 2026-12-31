@@ -21,7 +21,7 @@ use crate::models::{
 use crate::processes::{aggregate_resources, enrich_with_managed, ProcessSampler, ProcessUniverse};
 use crate::providers::ProviderManager;
 use crate::services::ManagedManager;
-use crate::storage::Store;
+use crate::storage::{Store, HEALTH_RETENTION_SECS};
 use crate::util::{now_rfc3339, now_unix};
 use crate::winapi;
 
@@ -42,6 +42,11 @@ const HEALTH_HISTORY_LEN: usize = 32;
 const UNHEALTHY_CONFIRM_SCANS: u32 = 2;
 /// Minimum seconds between two notifications of the same kind for one service.
 const NOTIFY_COOLDOWN_SECS: i64 = 600;
+/// Minimum seconds between two persisted samples of the same service. The
+/// history chart shows a trend, not a probe log, so scans are downsampled.
+const HEALTH_PERSIST_INTERVAL_SECS: i64 = 20;
+/// How often expired health samples are deleted from SQLite.
+const HEALTH_PRUNE_INTERVAL_SECS: i64 = 3600;
 
 pub struct DiscoveryEngine {
     app: AppHandle,
@@ -59,6 +64,9 @@ pub struct DiscoveryEngine {
     health_streak: Mutex<HashMap<String, u32>>,
     notify_cooldown: Mutex<HashMap<String, i64>>,
     health_history: Mutex<HashMap<String, VecDeque<HealthSample>>>,
+    pending_health: Mutex<Vec<(String, HealthSample)>>,
+    last_health_persist: Mutex<HashMap<String, i64>>,
+    last_health_prune: Mutex<i64>,
     scans: AtomicU64,
 }
 
@@ -102,6 +110,9 @@ impl DiscoveryEngine {
             health_streak: Mutex::new(HashMap::new()),
             notify_cooldown: Mutex::new(HashMap::new()),
             health_history: Mutex::new(HashMap::new()),
+            pending_health: Mutex::new(Vec::new()),
+            last_health_persist: Mutex::new(HashMap::new()),
+            last_health_prune: Mutex::new(0),
             scans: AtomicU64::new(0),
         })
     }
@@ -420,7 +431,13 @@ impl DiscoveryEngine {
                 });
             let protocol = outcome.protocol.clone();
             let favorite_metadata = metadata_map.get(&service.fingerprint);
-            let history = self.record_health(&service.id, now, &health, resources.as_ref());
+            let history = self.record_health(
+                &service.id,
+                &service.fingerprint,
+                now,
+                &health,
+                resources.as_ref(),
+            );
             let mut evidence = classification.evidence.clone();
             if service.provider == PROVIDER_DOCKER {
                 evidence.push(Evidence {
@@ -506,6 +523,7 @@ impl DiscoveryEngine {
             .ok();
         let live_ids = pending.iter().map(|service| service.id.as_str());
         self.prune_health_history(live_ids);
+        self.flush_pending_health(now);
 
         services.sort_by(|a, b| {
             (a.primary_port, provider_rank(&a.provider), &a.name).cmp(&(
@@ -809,28 +827,85 @@ impl DiscoveryEngine {
         (unhealthy, exposed)
     }
 
-    /// Append a sample to the service's ring buffer and return the current history.
+    /// Append a sample to the service's ring buffer and queue a downsampled copy
+    /// for SQLite. The ring buffer feeds the card sparkline and is rebuilt on
+    /// every scan; the queued copy feeds the long-term chart in the detail view.
     fn record_health(
         &self,
         id: &str,
+        fingerprint: &str,
         now: i64,
         health: &HealthInfo,
         resources: Option<&crate::models::ResourceUsage>,
     ) -> Vec<HealthSample> {
-        let Ok(mut history) = self.health_history.lock() else {
-            return Vec::new();
-        };
-        let buffer = history.entry(id.to_string()).or_default();
-        buffer.push_back(HealthSample {
+        let sample = HealthSample {
             at: now,
             status: health.status,
             latency_ms: health.latency_ms,
             cpu_percent: resources.map(|usage| usage.cpu_percent).unwrap_or(0.0),
-        });
+        };
+        let Ok(mut history) = self.health_history.lock() else {
+            return Vec::new();
+        };
+        let buffer = history.entry(id.to_string()).or_default();
+        buffer.push_back(sample.clone());
         while buffer.len() > HEALTH_HISTORY_LEN {
             buffer.pop_front();
         }
-        buffer.iter().cloned().collect()
+        let snapshot = buffer.iter().cloned().collect();
+        drop(history);
+
+        let persist = self
+            .last_health_persist
+            .lock()
+            .map(|mut last| match last.get(fingerprint) {
+                Some(previous) if now - *previous < HEALTH_PERSIST_INTERVAL_SECS => false,
+                _ => {
+                    last.insert(fingerprint.to_string(), now);
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if persist {
+            if let Ok(mut pending) = self.pending_health.lock() {
+                pending.push((fingerprint.to_string(), sample));
+            }
+        }
+        snapshot
+    }
+
+    /// Write the samples queued by this scan and prune expired rows hourly.
+    fn flush_pending_health(&self, now: i64) {
+        let batch: Vec<(String, HealthSample)> = self
+            .pending_health
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default();
+        if !batch.is_empty() {
+            if let Err(error) = self.store.append_health_samples(&batch) {
+                tracing::warn!(%error, samples = batch.len(), "unable to persist health history");
+            }
+        }
+        let due = self
+            .last_health_prune
+            .lock()
+            .map(|mut last| {
+                if now - *last < HEALTH_PRUNE_INTERVAL_SECS {
+                    false
+                } else {
+                    *last = now;
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if due {
+            if let Err(error) = self.store.prune_health_history(now - HEALTH_RETENTION_SECS) {
+                tracing::warn!(%error, "unable to prune persisted health history");
+            }
+            if let Ok(mut persisted) = self.last_health_persist.lock() {
+                persisted.retain(|_, at| now - *at < HEALTH_PERSIST_INTERVAL_SECS * 4);
+            }
+        }
     }
 
     fn prune_health_history<'a>(&self, live_ids: impl Iterator<Item = &'a str>) {

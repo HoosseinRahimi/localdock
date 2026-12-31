@@ -8,6 +8,8 @@ pub mod providers;
 pub mod security;
 pub mod services;
 pub mod storage;
+pub mod tray;
+pub mod updates;
 pub mod util;
 #[cfg(windows)]
 pub mod winapi;
@@ -16,8 +18,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, RunEvent};
 
 use commands::{show_window, AppState};
@@ -94,7 +94,7 @@ pub fn run() {
                 providers,
             };
             app.manage(state);
-            setup_tray(app)?;
+            tray::setup(app)?;
 
             if settings
                 .read()
@@ -137,6 +137,34 @@ pub fn run() {
                     }
                 });
             }
+            {
+                // One check per launch. Nothing is downloaded: a newer release
+                // only produces a notification that links to the release page.
+                let enabled = settings
+                    .read()
+                    .map(|settings| settings.check_for_updates)
+                    .unwrap_or(true);
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    if !enabled {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    let update = crate::updates::check().await;
+                    if update.newer {
+                        if let Some(latest) = &update.latest_version {
+                            tracing::info!(
+                                current = %update.current_version,
+                                latest = %latest,
+                                "a newer LocalDock release is published"
+                            );
+                        }
+                        crate::commands::notify_update(&handle, &update);
+                    } else if let Some(detail) = update.detail {
+                        tracing::debug!(%detail, "update check finished without a newer release");
+                    }
+                });
+            }
 
             tracing::info!(
                 version = env!("CARGO_PKG_VERSION"),
@@ -175,6 +203,8 @@ pub fn run() {
             commands::update_settings,
             commands::set_service_metadata,
             commands::clear_service_metadata,
+            commands::get_health_history,
+            commands::check_for_updates,
             commands::list_managed_services,
             commands::create_managed_service,
             commands::update_managed_service,
@@ -232,7 +262,7 @@ pub fn run() {
 /// Both the tray Quit item and the runtime exit request go through this path.
 /// Calling `AppHandle::exit` directly skips the `ExitRequested` cleanup, which
 /// left managed child processes running after LocalDock itself had quit.
-fn begin_shutdown(app: &tauri::AppHandle) {
+pub(crate) fn begin_shutdown(app: &tauri::AppHandle) {
     if EXIT_IN_PROGRESS.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -273,43 +303,4 @@ fn init_logging(log_dir: &std::path::Path) {
         // A subscriber from a test harness or development trace is fine.
         eprintln!("LocalDock logging subscriber was already initialized");
     }
-}
-
-fn setup_tray(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let show = MenuItem::with_id(app, "show", "Open LocalDock", true, None::<&str>)?;
-    let refresh = MenuItem::with_id(app, "refresh", "Refresh services", true, None::<&str>)?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit LocalDock", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &refresh, &separator, &quit])?;
-    let mut builder = TrayIconBuilder::with_id("localdock-tray")
-        .tooltip("LocalDock — localhost service manager")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => show_window(app),
-            "refresh" => {
-                let engine = app.state::<AppState>().engine.clone();
-                tauri::async_runtime::spawn(async move {
-                    engine.scan(DiscoveryEventReason::Manual, true).await;
-                });
-                let _ = app.emit(EVENT_REFRESH_REQUESTED, ());
-            }
-            "quit" => begin_shutdown(app),
-            _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show_window(tray.app_handle());
-            }
-        });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    builder.build(app)?;
-    Ok(())
 }

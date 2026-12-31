@@ -12,6 +12,7 @@ import {
   type DiscoverySnapshot,
   type DockerContainer,
   type ForceStopRequest,
+  type HealthHistory,
   type ImportReport,
   type ManagedLogEvent,
   type ManagedLogs,
@@ -23,6 +24,7 @@ import {
   type ServiceMetadata,
   type Settings,
   type StopProcessRequest,
+  type UpdateInfo,
   type WslDistribution,
 } from "./types";
 
@@ -96,6 +98,9 @@ export const api = {
   setMetadata: (metadata: ServiceMetadata) =>
     call<ServiceMetadata>("set_service_metadata", { metadata }),
   clearMetadata: () => call<void>("clear_service_metadata"),
+  healthHistory: (fingerprint: string, hours: number) =>
+    call<HealthHistory>("get_health_history", { fingerprint, hours }),
+  checkForUpdates: () => call<UpdateInfo>("check_for_updates"),
   managed: () => call<ManagedService[]>("list_managed_services"),
   createManaged: (input: ManagedServiceInput) =>
     call<ManagedService>("create_managed_service", { input }),

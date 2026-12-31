@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "LocalDock — universal localhost service manager for Windows"
 authors = ["LocalDock contributors"]
 license = "MIT"
-repository = "https://github.com/localdock/localdock"
+repository = "https://github.com/HoosseinRahimi/localdock"
 edition = "2021"
 rust-version = "1.84"
 

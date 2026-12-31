@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_notification::NotificationExt;
 
 use crate::dashboards::DashboardManager;
 use crate::discovery::DiscoveryEngine;
@@ -9,14 +10,14 @@ use crate::error::{ApiError, ApiResult};
 use crate::models::{
     ActionResult, AppInfo, BootstrapState, ContainerActionRequest, DashboardBounds,
     DashboardSession, DiscoveryEventReason, DiscoverySnapshot, DockerContainer, ForceStopRequest,
-    ImportReport, ManagedLogEvent, ManagedLogs, ManagedService, ManagedServiceInput,
+    HealthHistory, ImportReport, ManagedLogEvent, ManagedLogs, ManagedService, ManagedServiceInput,
     ProcessDetails, ProcessInfo, ProviderStatus, ServiceMetadata, Settings, StopProcessRequest,
-    WslDistribution, EVENT_SETTINGS_UPDATED,
+    UpdateInfo, WslDistribution, EVENT_SETTINGS_UPDATED,
 };
 use crate::processes::{self, ProcessSampler, ProcessUniverse};
 use crate::providers::ProviderManager;
 use crate::services::ManagedManager;
-use crate::storage::Store;
+use crate::storage::{Store, HEALTH_RETENTION_HOURS};
 use crate::util::safe_label;
 
 pub struct AppState {
@@ -226,6 +227,53 @@ pub fn clear_service_metadata(state: State<'_, AppState>) -> ApiResult<()> {
     state.store.clear_metadata()?;
     refresh_after_action(state.engine.clone());
     Ok(())
+}
+
+/// Persisted health samples for one service fingerprint within the requested
+/// window. Bounded by the retention period, so a chart cannot request unbounded
+/// history from the database.
+#[tauri::command]
+pub fn get_health_history(
+    state: State<'_, AppState>,
+    fingerprint: String,
+    hours: Option<u32>,
+) -> ApiResult<HealthHistory> {
+    if fingerprint.trim().is_empty() || fingerprint.len() > 512 {
+        return Err(ApiError::validation("Invalid service fingerprint."));
+    }
+    let fingerprint = fingerprint.trim().to_string();
+    let hours = hours.unwrap_or(24).clamp(1, HEALTH_RETENTION_HOURS);
+    let since = crate::util::now_unix() - hours as i64 * 3600;
+    let (points, truncated) = state.store.health_history(&fingerprint, since, 3000)?;
+    Ok(HealthHistory {
+        fingerprint,
+        hours,
+        retention_hours: HEALTH_RETENTION_HOURS,
+        points,
+        truncated,
+    })
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> UpdateInfo {
+    crate::updates::check().await
+}
+
+/// Tell the operator a newer release exists. Nothing is downloaded or installed;
+/// the Settings page links to the published release instead.
+pub fn notify_update(app: &AppHandle, update: &UpdateInfo) {
+    let Some(latest) = update.latest_version.as_deref() else {
+        return;
+    };
+    let _ = app
+        .notification()
+        .builder()
+        .title("LocalDock update available")
+        .body(format!(
+            "Release {latest} is published; this build is {}. See Settings → About for the link.",
+            update.current_version
+        ))
+        .show();
 }
 
 #[tauri::command]

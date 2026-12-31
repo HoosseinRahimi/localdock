@@ -98,6 +98,24 @@ export interface HealthSample {
   cpuPercent: number;
 }
 
+/** Persisted health window for one service fingerprint. */
+export interface HealthHistory {
+  fingerprint: string;
+  hours: number;
+  retentionHours: number;
+  points: HealthSample[];
+  truncated: boolean;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string | null;
+  newer: boolean;
+  url: string | null;
+  checkedAt: string | null;
+  detail: string | null;
+}
+
 export interface DiscoveredService {
   id: string;
   fingerprint: string;
@@ -317,6 +335,7 @@ export interface Settings {
   compactCards: boolean;
   autoStartManaged: boolean;
   confirmForceStop: boolean;
+  checkForUpdates: boolean;
   sidebarWidth: number;
   dashboardMaxTabs: number;
 }
@@ -408,6 +427,8 @@ export interface StopProcessRequest {
 }
 
 export interface ForceStopRequest extends StopProcessRequest {
+  /** Terminate every descendant the process started as well. */
+  includeChildren: boolean;
   confirm: boolean;
 }
 
