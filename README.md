@@ -68,6 +68,9 @@ Artifacts:
 When `CARGO_TARGET_DIR` is set, substitute that directory for `src-tauri/target`. The MSI installs
 for the current user by default; the NSIS installer is per-user as configured.
 
+Pushing a `v*` tag builds both installers in CI and attaches them to the GitHub release
+(`.github/workflows/release.yml`). Signing is described in the development guide.
+
 ## Development
 
 ```powershell
