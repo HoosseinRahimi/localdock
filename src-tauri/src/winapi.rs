@@ -420,10 +420,11 @@ unsafe extern "system" fn enum_close_window(hwnd: HWND, lparam: LPARAM) -> BOOL 
     let data = &mut *(lparam as *mut CloseWindowData);
     let mut window_pid = 0u32;
     GetWindowThreadProcessId(hwnd, &mut window_pid);
-    if window_pid == data.pid && IsWindowVisible(hwnd) != 0 {
-        if PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
-            data.posted += 1;
-        }
+    if window_pid == data.pid
+        && IsWindowVisible(hwnd) != 0
+        && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+    {
+        data.posted += 1;
     }
     1
 }

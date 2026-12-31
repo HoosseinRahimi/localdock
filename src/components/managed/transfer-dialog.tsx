@@ -92,12 +92,17 @@ export function TransferDialog({
         description: parts.join(" · "),
         tone: report.errors.length ? "warning" : "success",
       });
-      if (report.errors.length) {
-        setError(report.errors.join("\n"));
-        onImported();
+      onImported();
+      const followUps = [...report.errors];
+      if (report.needsSecrets.length) {
+        followUps.push(
+          `Secret values are never exported. Re-enter them for: ${report.needsSecrets.join(", ")}.`,
+        );
+      }
+      if (followUps.length) {
+        setError(followUps.join("\n"));
         return;
       }
-      onImported();
       onOpenChange(false);
     } catch (importError) {
       setError(errorMessage(importError));

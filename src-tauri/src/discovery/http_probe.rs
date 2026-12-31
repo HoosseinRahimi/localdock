@@ -267,9 +267,7 @@ fn header(
 }
 
 fn status_error(status: StatusCode) -> Option<String> {
-    if status.is_server_error() {
-        Some(format!("Server returned HTTP {}", status.as_u16()))
-    } else if status.is_client_error() {
+    if status.is_server_error() || status.is_client_error() {
         Some(format!("Server returned HTTP {}", status.as_u16()))
     } else {
         None
