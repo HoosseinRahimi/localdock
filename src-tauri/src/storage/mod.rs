@@ -533,7 +533,7 @@ mod tests {
                 ("fp".into(), sample(20, HealthStatus::Healthy, None)),
             ])
             .unwrap();
-        assert_eq!(store.prune_health_history(10).unwrap(), 1);
+        assert_eq!(store.prune_health_history(11).unwrap(), 2);
         let (points, _) = store.health_history("fp", 0, 10).unwrap();
         assert_eq!(points.len(), 1);
         assert_eq!(points[0].at, 20);
