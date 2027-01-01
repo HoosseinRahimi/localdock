@@ -59,7 +59,9 @@ cloud sync, no shell execution, no elevation requests.
 
 ## Install
 
-Build the installers from source:
+Download the [Windows x64 installers](https://github.com/HoosseinRahimi/localdock/releases/latest). Choose the setup EXE for a per-user installation or the MSI for Windows Installer.
+
+To build from source:
 
 ```powershell
 pnpm install
@@ -68,13 +70,13 @@ pnpm tauri build
 
 Artifacts:
 
-- `src-tauri/target/release/bundle/msi/LocalDock_0.1.0_x64_en-US.msi`
-- `src-tauri/target/release/bundle/nsis/LocalDock_0.1.0_x64-setup.exe`
+- `src-tauri/target/release/bundle/msi/LocalDock_0.2.0_x64_en-US.msi`
+- `src-tauri/target/release/bundle/nsis/LocalDock_0.2.0_x64-setup.exe`
 
 When `CARGO_TARGET_DIR` is set, substitute that directory for `src-tauri/target`. The MSI installs
 for the current user by default; the NSIS installer is per-user as configured.
 
-Pushing a `v*` tag builds both installers in CI and attaches them to the GitHub release
+Pushing a `v*` tag builds both installers in CI and attaches them to a draft GitHub release for validation
 (`.github/workflows/release.yml`). Signing is described in the development guide.
 
 ## Development

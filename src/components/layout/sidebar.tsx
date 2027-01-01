@@ -346,7 +346,7 @@ export function Sidebar() {
                 className="flex min-w-0 flex-1 items-center gap-2 rounded px-2 py-1 text-left text-[10px] text-muted-foreground hover:text-foreground"
               >
                 <Settings2 className="h-3 w-3" />
-                <span className="truncate">v{appInfo?.version ?? "0.1.0"}</span>
+                <span className="truncate">v{appInfo?.version ?? "0.2.0"}</span>
                 <span className="ml-auto rounded border border-border/60 px-1 py-px font-mono text-[8.5px] uppercase tracking-wide">
                   {appInfo?.buildProfile ?? "release"}
                 </span>

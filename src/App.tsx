@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ErrorBoundary } from "@/components/error-boundary";
@@ -10,13 +10,6 @@ import { CommandPalette } from "@/components/command-palette";
 import { DashboardHost } from "@/components/dashboard/dashboard-host";
 import { ServiceDetailDialog } from "@/components/services/service-detail-dialog";
 import { OverviewPage } from "@/pages/overview-page";
-import { ServicesPage } from "@/pages/services-page";
-import { PortsPage } from "@/pages/ports-page";
-import { ProcessesPage } from "@/pages/processes-page";
-import { ManagedPage } from "@/pages/managed-page";
-import { RuntimesPage } from "@/pages/runtimes-page";
-import { LogsPage } from "@/pages/logs-page";
-import { SettingsPage } from "@/pages/settings-page";
 import { useDiscovery } from "@/hooks/use-data";
 import { useRuntimeBridge, useThemeSync } from "@/hooks/use-runtime-bridge";
 import { api, isTauriRuntime } from "@/lib/ipc";
@@ -24,7 +17,15 @@ import { queryClient } from "@/lib/query-client";
 import { useUiStore } from "@/stores/ui-store";
 import type { Page } from "@/stores/ui-store";
 
-const pages: Record<Page, () => React.JSX.Element> = {
+const ServicesPage = lazy(() => import("@/pages/services-page").then((m) => ({ default: m.ServicesPage })));
+const PortsPage = lazy(() => import("@/pages/ports-page").then((m) => ({ default: m.PortsPage })));
+const ProcessesPage = lazy(() => import("@/pages/processes-page").then((m) => ({ default: m.ProcessesPage })));
+const ManagedPage = lazy(() => import("@/pages/managed-page").then((m) => ({ default: m.ManagedPage })));
+const RuntimesPage = lazy(() => import("@/pages/runtimes-page").then((m) => ({ default: m.RuntimesPage })));
+const LogsPage = lazy(() => import("@/pages/logs-page").then((m) => ({ default: m.LogsPage })));
+const SettingsPage = lazy(() => import("@/pages/settings-page").then((m) => ({ default: m.SettingsPage })));
+
+const pages: Record<Page, React.ComponentType> = {
   overview: OverviewPage,
   services: ServicesPage,
   ports: PortsPage,
@@ -126,7 +127,13 @@ function Shell() {
         <TopBar />
         {backendMissing ? <OfflineBanner /> : null}
         <main className="relative flex min-h-0 flex-1 flex-col">
-          {activeTabId ? <DashboardHost /> : <CurrentPage />}
+          {activeTabId ? (
+            <DashboardHost />
+          ) : (
+            <Suspense fallback={<div role="status" className="p-6 text-sm text-muted-foreground">Loading…</div>}>
+              <CurrentPage />
+            </Suspense>
+          )}
         </main>
         <StatusBar />
       </div>

@@ -427,7 +427,7 @@ export function SettingsPage() {
             description="Open-source localhost service manager."
           >
             <div className="grid gap-2 sm:grid-cols-3">
-              <InfoTile label="Version" value={appInfo?.version ?? "0.1.0"} />
+              <InfoTile label="Version" value={appInfo?.version ?? "0.2.0"} />
               <InfoTile label="Build" value={appInfo?.buildProfile ?? "release"} />
               <InfoTile label="Platform" value={`${appInfo?.platform ?? "windows"} ${appInfo?.arch ?? "x86_64"}`} />
             </div>

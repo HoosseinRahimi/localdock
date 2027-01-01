@@ -24,5 +24,12 @@ export default defineConfig({
     target: "chrome111",
     minify: "esbuild",
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ["react", "react-dom/client", "react/jsx-runtime"],
+        },
+      },
+    },
   },
 });
