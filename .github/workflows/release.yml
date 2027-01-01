@@ -35,7 +35,7 @@ jobs:
         run: pnpm tauri build
 
       - name: Upload installers as workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: localdock-installers
           path: |
